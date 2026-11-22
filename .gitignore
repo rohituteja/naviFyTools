@@ -13,3 +13,10 @@ venv/
 .idea/
 .vscode/
 secrets.txt*
+
+# Local agent tooling, notes, one-off scripts
+.agents/
+skills-lock.json
+handoff.txt
+rebuild_cache.py
+*.pkl.bak*
