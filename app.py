@@ -21,6 +21,16 @@ app.secret_key = os.urandom(24)  # Required for session management
 # Import your existing scripts
 import naviDJ
 
+# Resolve app-owned files relative to this module so launching from another
+# working directory doesn't read or write unrelated config/cache files.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SECRETS_FILE = os.path.join(APP_DIR, 'secrets.txt')
+
+
+def resolve_app_path(path):
+    return path if os.path.isabs(path) else os.path.join(APP_DIR, path)
+
+
 # Global queue for script output
 output_queues = {}
 
@@ -30,7 +40,7 @@ dj_processes = {}
 
 # Last N naviDJ runs (prompt, decision log, tracks, feedback), persisted so
 # runs can be reviewed/annotated from the History tab.
-HISTORY_FILE = os.path.join(os.path.dirname(__file__), 'playlist_history.json')
+HISTORY_FILE = os.path.join(APP_DIR, 'playlist_history.json')
 HISTORY_MAX = 10
 # ponytail: in-process lock only; enough for the single-process Flask dev
 # server, add file locking if this ever runs multi-process.
@@ -62,7 +72,7 @@ def is_secret_key(key):
 
 def read_secrets():
     secrets = configparser.ConfigParser(interpolation=None)
-    secrets.read('secrets.txt')
+    secrets.read(SECRETS_FILE)
     return secrets
 
 
@@ -116,7 +126,7 @@ def write_secrets(config_data):
                 continue  # blank secret field = keep existing value
             secrets[section][key] = val
 
-    with open('secrets.txt', 'w') as f:
+    with open(SECRETS_FILE, 'w') as f:
         secrets.write(f)
 
 def get_spotify_oauth():
@@ -129,7 +139,9 @@ def get_spotify_oauth():
     client_secret = secrets.get("spotify", "client_secret", fallback=None)
     redirect_uri = secrets.get("spotify", "redirect_uri", fallback="http://localhost:5000/callback")
     scope = secrets.get("spotify", "scope", fallback="user-read-private user-read-playback-state user-library-read user-library-modify playlist-modify-public playlist-modify-private playlist-read-private")
-    cache_path = secrets.get("spotify", "cache_path", fallback=".cache-spotify")
+    cache_path = resolve_app_path(
+        secrets.get("spotify", "cache_path", fallback=".cache-spotify")
+    )
     
     if not client_id or not client_secret:
         return None
@@ -656,8 +668,7 @@ def spotify_logout():
     if sp_oauth:
         try:
             # Clear the cache file - use the cache_path from secrets
-            secrets = read_secrets()
-            cache_path = secrets.get("spotify", "cache_path", fallback=".cache-spotify")
+            cache_path = sp_oauth.cache_path
             if os.path.exists(cache_path):
                 os.remove(cache_path)
         except Exception as e:

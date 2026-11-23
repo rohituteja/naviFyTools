@@ -1117,50 +1117,86 @@ def generate_playlist_chunked(
 # PLAYLIST PUSH/UPDATE HELPERS
 # --------------------------------------------------
 
+def _subsonic_xml_request(endpoint: str, params: dict, context: str):
+    """Return a successful Subsonic XML response, or None on API/HTTP failure."""
+    try:
+        response = requests.get(
+            f"{SUBSONIC_BASE_URL}/{endpoint}",
+            params=params,
+            timeout=60,
+        )
+        response.raise_for_status()
+    except requests.exceptions.RequestException as exc:
+        # Avoid logging the request URL, which includes Subsonic auth params.
+        print(f"ERROR: {context}: request failed ({type(exc).__name__}).")
+        return None
+
+    try:
+        root = ET.fromstring(response.content)
+    except ET.ParseError as exc:
+        print(f"ERROR: {context}: invalid XML response ({type(exc).__name__}).")
+        return None
+
+    if root.get("status") == "failed":
+        namespace = root.tag.split("}", 1)[0] + "}" if "}" in root.tag else ""
+        error = root.find(f"{namespace}error")
+        code = error.get("code") if error is not None else "?"
+        print(f"ERROR: {context}: Subsonic rejected request (code {code}).")
+        return None
+
+    return root
+
 
 def _update_playlist_on_server(
     name: str, song_ids: list[str], description: str
 ) -> bool:
-    pl_resp = requests.get(
-        f"{SUBSONIC_BASE_URL}/getPlaylists", params=SUBSONIC_AUTH_PARAMS
+    root = _subsonic_xml_request(
+        "getPlaylists", SUBSONIC_AUTH_PARAMS, "getPlaylists"
     )
-    pl_resp.raise_for_status()
-    root = ET.fromstring(pl_resp.content)
-    ns = root.tag.split("}")[0] + "}"
+    if root is None:
+        return False
+
+    namespace = root.tag.split("}", 1)[0] + "}" if "}" in root.tag else ""
     plid = next(
         (
             pl.get("id")
-            for pl in root.findall(f".//{ns}playlist")
+            for pl in root.findall(f".//{namespace}playlist")
             if pl.get("name") == name
         ),
         None,
     )
 
     if plid:
-        upd = requests.get(
-            f"{SUBSONIC_BASE_URL}/createPlaylist",
-            params={**SUBSONIC_AUTH_PARAMS, "playlistId": plid, "songId": song_ids},
+        updated = _subsonic_xml_request(
+            "createPlaylist",
+            {**SUBSONIC_AUTH_PARAMS, "playlistId": plid, "songId": song_ids},
+            "update existing playlist",
         )
-        if upd.status_code != 200:
-            print("ERROR: Failed to update existing playlist tracks.")
+        if updated is None:
             return False
     else:
-        upd = requests.get(
-            f"{SUBSONIC_BASE_URL}/createPlaylist",
-            params={**SUBSONIC_AUTH_PARAMS, "name": name, "songId": song_ids},
+        created = _subsonic_xml_request(
+            "createPlaylist",
+            {**SUBSONIC_AUTH_PARAMS, "name": name, "songId": song_ids},
+            "create playlist",
         )
-        if upd.status_code != 200:
-            print("ERROR: Failed to create playlist.")
+        if created is None:
             return False
-        root = ET.fromstring(upd.content)
-        plid = root.find(f".//{ns}playlist").get("id")
+        namespace = created.tag.split("}", 1)[0] + "}" if "}" in created.tag else ""
+        playlist = created.find(f".//{namespace}playlist")
+        plid = playlist.get("id") if playlist is not None else None
+        if not plid:
+            print("ERROR: Playlist creation response did not include an ID.")
+            return False
 
-    desc_upd = requests.get(
-        f"{SUBSONIC_BASE_URL}/updatePlaylist",
-        params={**SUBSONIC_AUTH_PARAMS, "playlistId": plid, "comment": description},
+    description_updated = _subsonic_xml_request(
+        "updatePlaylist",
+        {**SUBSONIC_AUTH_PARAMS, "playlistId": plid, "comment": description},
+        "update playlist description",
     )
-    if desc_upd.status_code != 200:
+    if description_updated is None:
         print("ERROR: Tracks updated but could not set description.")
+        return False
 
     return True
 
@@ -2487,6 +2523,7 @@ def _main_impl(args):
         )
     else:
         print("ERROR: Failed to update playlist on server.")
+        raise SystemExit(1)
 
     print("STAGE: Complete")
     print("\nComplete!")

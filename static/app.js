@@ -49,7 +49,7 @@ async function fetchModels(apiType) {
         const result = await response.json();
         
         if (result.error) {
-            modelSelect.innerHTML = `<option value="">Error: ${result.error}</option>`;
+            modelSelect.innerHTML = `<option value="">Error: ${escapeHtml(result.error)}</option>`;
             return;
         }
         
@@ -107,7 +107,7 @@ async function fetchEmbeddingModels(apiType) {
             const result = await response.json();
             
             if (result.error) {
-                embeddingSelect.innerHTML = `<option value="">Error: ${result.error}</option>`;
+                embeddingSelect.innerHTML = `<option value="">Error: ${escapeHtml(result.error)}</option>`;
                 return;
             }
             
@@ -344,10 +344,11 @@ function setupDjForm() {
         }
     }
 
-    function addStat(html) {
+    function addStat(text, isError = false) {
         if (!statsEl) return;
-        statLines.push(html);
-        statsEl.innerHTML = statLines.map(t => `<span class="stat-chip">${t}</span>`).join('');
+        const className = isError ? 'stat-chip log-error' : 'stat-chip';
+        statLines.push(`<span class="${className}">${escapeHtml(text)}</span>`);
+        statsEl.innerHTML = statLines.join('');
     }
 
     function renderTracklist(payload) {
@@ -413,7 +414,7 @@ function setupDjForm() {
             const result = await response.json();
 
             if (!result.task_id) {
-                addStat(`<span class="log-error">Error: ${escapeHtml(result.error || 'Failed to start run.')}</span>`);
+                addStat(`Error: ${result.error || 'Failed to start run.'}`, true);
                 setRunning(false);
                 return;
             }
@@ -451,7 +452,7 @@ function setupDjForm() {
                 }
 
                 const isError = /^error:/i.test(line.trim());
-                if (isError) addStat(`<span class="log-error">${escapeHtml(line)}</span>`);
+                if (isError) addStat(line, true);
 
                 if (outputDiv) {
                     const rendered = isError ? `<span class="log-error">${escapeHtml(line)}</span>` : escapeHtml(line);
@@ -477,7 +478,7 @@ function setupDjForm() {
                 setRunning(false);
             };
         } catch (error) {
-            addStat(`<span class="log-error">Error: ${escapeHtml(String(error))}</span>`);
+            addStat(`Error: ${String(error)}`, true);
             setRunning(false);
         }
     });
@@ -571,7 +572,8 @@ function handleScriptExecution(formId, outputId, endpoint) {
                     const isError = /^error:/i.test(line.trim());
                     // Detect progress bar lines (tqdm or similar)
                     const isProgressBar = (line.includes('|') && /\d+%\|/.test(line)) || line.includes('song/s') || line.includes('Building playlist:');
-                    const rendered = isError ? `<span class="log-error">${line}</span>` : line;
+                    const escapedLine = escapeHtml(line);
+                    const rendered = isError ? `<span class="log-error">${escapedLine}</span>` : escapedLine;
 
                     if (isProgressBar) {
                         // Overwrite the last line
@@ -597,12 +599,12 @@ function handleScriptExecution(formId, outputId, endpoint) {
                 finishRun();
                 if (result.error) {
                     outputDiv.classList.remove('d-none');
-                    outputDiv.innerHTML += `<span class="log-error">Error: ${result.error}</span><br>`;
+                    outputDiv.innerHTML += `<span class="log-error">Error: ${escapeHtml(result.error)}</span><br>`;
                 }
             }
         } catch (error) {
             outputDiv.classList.remove('d-none');
-            outputDiv.innerHTML += `<span class="log-error">Error: ${error}</span><br>`;
+            outputDiv.innerHTML += `<span class="log-error">Error: ${escapeHtml(error)}</span><br>`;
             finishRun();
         }
     });
@@ -700,14 +702,28 @@ async function maybeLoadOwnedPlaylists() {
             list.innerHTML = '';
             data.forEach(pl => {
                 const id = `pl_${pl.id}`;
+                const name = String(pl.name || '');
                 const row = document.createElement('div');
                 row.className = 'form-check';
-                row.dataset.filterText = (pl.name || '').toLowerCase();
-                row.innerHTML = `
-                    <input class="form-check-input" type="checkbox" id="${id}" data-pl-name="${pl.name || ''}">
-                    <label class="form-check-label" for="${id}">
-                        ${pl.name || ''} <span class="text-muted">(${pl.tracks_total || 0})</span>
-                    </label>`;
+                row.dataset.filterText = name.toLowerCase();
+
+                const checkbox = document.createElement('input');
+                checkbox.className = 'form-check-input';
+                checkbox.type = 'checkbox';
+                checkbox.id = id;
+                checkbox.dataset.plName = name;
+
+                const label = document.createElement('label');
+                label.className = 'form-check-label';
+                label.htmlFor = id;
+                label.append(document.createTextNode(`${name} `));
+
+                const count = document.createElement('span');
+                count.className = 'text-muted';
+                count.textContent = `(${pl.tracks_total || 0})`;
+                label.append(count);
+
+                row.append(checkbox, label);
                 list.appendChild(row);
             });
             chooser.style.display = 'block';

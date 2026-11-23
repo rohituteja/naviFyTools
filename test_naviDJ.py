@@ -4,10 +4,17 @@ Run:  ./pipenv/bin/python test_naviDJ.py
 No framework, no fixtures -- matches this repo's minimal style.
 """
 
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
 from naviDJ import (
+    _main_impl,
     extract_prompt_entities,
     _trim_to_relevance,
-    _context_overlaps_explicit_artists,
+    _context_overlaps_explicit,
+    _update_playlist_on_server,
 )
 
 
@@ -61,7 +68,7 @@ def test_context_discarded_when_no_explicit_artist_overlap():
         {"artist": "Djo"},
         {"artist": "The Voidz & Julian Casablancas"},
     ]
-    assert not _context_overlaps_explicit_artists(context, ["Michael Jackson"])
+    assert not _context_overlaps_explicit(context, ["Michael Jackson"])
 
 
 def test_context_kept_when_explicit_artist_present():
@@ -70,7 +77,101 @@ def test_context_kept_when_explicit_artist_present():
         {"artist": "The Strokes"},
         {"artist": "Michael Jackson & Paul McCartney"},
     ]
-    assert _context_overlaps_explicit_artists(context, ["Michael Jackson"])
+    assert _context_overlaps_explicit(context, ["Michael Jackson"])
+
+
+def _mock_subsonic_response(body):
+    response = Mock()
+    response.raise_for_status.return_value = None
+    response.content = body.encode()
+    return response
+
+
+def test_upload_rejects_subsonic_failure_response():
+    namespace = "http://subsonic.org/restapi"
+    responses = [
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="ok"><playlists/></subsonic-response>'
+        ),
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="failed"><error code="10" message="failed"/></subsonic-response>'
+        ),
+    ]
+    with patch("naviDJ.requests.get", side_effect=responses) as get:
+        with redirect_stdout(StringIO()):
+            assert not _update_playlist_on_server(
+                "test playlist", ["song-1"], "test"
+            )
+        assert get.call_count == 2
+
+
+def test_upload_accepts_successful_subsonic_responses():
+    namespace = "http://subsonic.org/restapi"
+    responses = [
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="ok"><playlists/></subsonic-response>'
+        ),
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="ok"><playlist id="playlist-1"/></subsonic-response>'
+        ),
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="ok"/>'
+        ),
+    ]
+    with patch("naviDJ.requests.get", side_effect=responses) as get:
+        assert _update_playlist_on_server("test playlist", ["song-1"], "test")
+        assert get.call_count == 3
+
+
+def test_upload_failure_exits_nonzero():
+    song = {
+        "id": "song-1",
+        "title": "Test track",
+        "artist": "Test artist",
+        "album": "Test album",
+        "_relevance_score": 1,
+    }
+    args = SimpleNamespace(
+        playlist_name="test playlist",
+        prompt="ambient mood",
+        min_songs=1,
+        chunk_size=500,
+    )
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch("naviDJ.fetch_all_subsonic_songs", return_value=[song])
+        )
+        stack.enter_context(patch("naviDJ.fetch_all_artists", return_value=[]))
+        stack.enter_context(patch("naviDJ.fetch_all_genres", return_value=[]))
+        stack.enter_context(
+            patch(
+                "naviDJ.select_focus_metadata_single_call",
+                return_value={"artists": [], "genres": [], "albums": []},
+            )
+        )
+        stack.enter_context(patch("naviDJ.fetch_all_playlists", return_value=[]))
+        stack.enter_context(
+            patch("naviDJ.select_context_playlist_songs", return_value=[])
+        )
+        stack.enter_context(
+            patch("naviDJ.filter_library_by_metadata", return_value=[song])
+        )
+        stack.enter_context(
+            patch(
+                "naviDJ.generate_playlist_chunked",
+                return_value=[{"id": "song-1", "title": "Test track"}],
+            )
+        )
+        stack.enter_context(patch("naviDJ._song_genres", return_value=[]))
+        stack.enter_context(patch("naviDJ._update_playlist_on_server", return_value=False))
+
+        with redirect_stdout(StringIO()):
+            try:
+                _main_impl(args)
+            except SystemExit as exc:
+                assert exc.code == 1
+            else:
+                raise AssertionError("upload failure should exit nonzero")
 
 
 if __name__ == "__main__":
@@ -82,6 +183,9 @@ if __name__ == "__main__":
         test_trim_noop_and_missing_score,
         test_context_discarded_when_no_explicit_artist_overlap,
         test_context_kept_when_explicit_artist_present,
+        test_upload_rejects_subsonic_failure_response,
+        test_upload_accepts_successful_subsonic_responses,
+        test_upload_failure_exits_nonzero,
     ]:
         fn()
         print(f"PASS  {fn.__name__}")

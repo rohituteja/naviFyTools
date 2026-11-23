@@ -48,7 +48,7 @@ A simple web interface is now available for managing your naviFy tools!
 
 1. **Clone this repo**
 2. **Install dependencies**
-   - Python 3.8+
+   - Python 3.10+
    - `pip install -r requirements.txt`
 3. **Create a `secrets.txt` file in the repo root:**
 
