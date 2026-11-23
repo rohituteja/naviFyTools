@@ -313,7 +313,7 @@ def _era_bonus(release_year, era_range: tuple[int, int] | None) -> float:
 
 def configure_llm(mode: str = None, model: str = None) -> None:
     """Initialise the global `client`, `LLM_MODE`, and `LLM_MODEL` based on *mode* and *model*."""
-    global LLM_MODE, LLM_MODEL, client, EMBEDDING_MODEL, embedding_manager
+    global LLM_MODE, LLM_MODEL, THINKING_ENABLED, client, EMBEDDING_MODEL, embedding_manager
 
     # Use secrets.txt defaults if not provided
     mode = (mode or DEFAULT_LLM_MODE or "openai").lower()
