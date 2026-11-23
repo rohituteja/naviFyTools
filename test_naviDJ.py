@@ -4,8 +4,10 @@ Run:  ./pipenv/bin/python test_naviDJ.py
 No framework, no fixtures -- matches this repo's minimal style.
 """
 
+import os
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -174,6 +176,67 @@ def test_upload_failure_exits_nonzero():
                 raise AssertionError("upload failure should exit nonzero")
 
 
+def test_description_failure_still_counts_as_upload_success():
+    namespace = "http://subsonic.org/restapi"
+    responses = [
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="ok"><playlists/></subsonic-response>'
+        ),
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="ok"><playlist id="playlist-1"/></subsonic-response>'
+        ),
+        _mock_subsonic_response(
+            f'<subsonic-response xmlns="{namespace}" status="failed"><error code="0" message="failed"/></subsonic-response>'
+        ),
+    ]
+    with patch("naviDJ.requests.get", side_effect=responses) as get:
+        with redirect_stdout(StringIO()):
+            assert _update_playlist_on_server("test playlist", ["song-1"], "test")
+        assert get.call_count == 3
+
+
+def _spotify_oauth_with_cache(cache_path):
+    from spotipy.oauth2 import SpotifyOAuth
+
+    return SpotifyOAuth(
+        client_id="id",
+        client_secret="secret",
+        redirect_uri="http://localhost/callback",
+        cache_path=cache_path,
+    )
+
+
+def test_spotify_logout_removes_cached_token():
+    import app
+
+    with TemporaryDirectory() as tmp:
+        cache_path = os.path.join(tmp, ".cache-spotify")
+        with open(cache_path, "w") as f:
+            f.write("{}")
+        oauth = _spotify_oauth_with_cache(cache_path)
+        with patch("app.get_spotify_oauth", return_value=oauth):
+            response = app.app.test_client().post("/spotify/logout")
+        assert response.status_code == 200
+        assert not os.path.exists(cache_path)
+
+
+def test_invalid_grant_refresh_removes_cached_token():
+    import app
+
+    with TemporaryDirectory() as tmp:
+        cache_path = os.path.join(tmp, ".cache-spotify")
+        with open(cache_path, "w") as f:
+            f.write("{}")
+        oauth = _spotify_oauth_with_cache(cache_path)
+        expired = {"refresh_token": "r", "expires_at": 0}
+        with patch.object(oauth, "get_cached_token", return_value=expired), \
+                patch.object(oauth, "is_token_expired", return_value=True), \
+                patch.object(oauth, "refresh_access_token",
+                             side_effect=Exception("invalid_grant")):
+            assert app.get_valid_token(oauth) is None
+        assert not os.path.exists(cache_path)
+
+
 if __name__ == "__main__":
     for fn in [
         test_fuzzy_matches_typod_artist_only,
@@ -186,6 +249,9 @@ if __name__ == "__main__":
         test_upload_rejects_subsonic_failure_response,
         test_upload_accepts_successful_subsonic_responses,
         test_upload_failure_exits_nonzero,
+        test_description_failure_still_counts_as_upload_success,
+        test_spotify_logout_removes_cached_token,
+        test_invalid_grant_refresh_removes_cached_token,
     ]:
         fn()
         print(f"PASS  {fn.__name__}")

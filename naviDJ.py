@@ -1195,8 +1195,8 @@ def _update_playlist_on_server(
         "update playlist description",
     )
     if description_updated is None:
-        print("ERROR: Tracks updated but could not set description.")
-        return False
+        # Tracks are already saved; a missing description shouldn't fail the run.
+        print("WARNING: Tracks updated but could not set description.")
 
     return True
 

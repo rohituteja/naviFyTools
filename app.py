@@ -167,7 +167,7 @@ def get_valid_token(sp_oauth):
             token_info = sp_oauth.refresh_access_token(token_info["refresh_token"])
         except Exception as e:
             if "invalid_grant" in str(e).lower():
-                cache_path = sp_oauth.cache_path
+                cache_path = sp_oauth.cache_handler.cache_path
                 if os.path.exists(cache_path):
                     try:
                         os.remove(cache_path)
@@ -667,8 +667,7 @@ def spotify_logout():
     sp_oauth = get_spotify_oauth()
     if sp_oauth:
         try:
-            # Clear the cache file - use the cache_path from secrets
-            cache_path = sp_oauth.cache_path
+            cache_path = sp_oauth.cache_handler.cache_path
             if os.path.exists(cache_path):
                 os.remove(cache_path)
         except Exception as e:
