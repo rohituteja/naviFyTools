@@ -62,6 +62,7 @@ class EmbeddingManager:
         
         self._cached_dim = None
         self._load_cache()
+        self._check_provider()
     
     def _load_cache(self) -> None:
         """Load embeddings cache from disk with model validation."""
@@ -123,6 +124,19 @@ class EmbeddingManager:
                 self._cached_dim = _v.shape[0]
             break
     
+    def _check_provider(self) -> None:
+        """Invalidate the cache when the same model name is served by a
+        different endpoint, which may be a different model with the same
+        dimension. Caches written before this check adopt the current one."""
+        cached_base = self.metadata.get("base_url")
+        if cached_base and cached_base != self.base_url:
+            logger.warning(
+                f"Invalidating cache: embedding endpoint changed from '{cached_base}' to '{self.base_url}'"
+            )
+            self.cache = {}
+            self._cached_dim = None
+        self.metadata["base_url"] = self.base_url
+
     def _save_cache(self) -> None:
         """Save embeddings cache to disk with metadata."""
         try:
@@ -137,30 +151,17 @@ class EmbeddingManager:
     
     def check_library_size(self, current_library_size: int) -> None:
         """
-        Check if library size has increased and invalidate cache if needed.
-        
-        Args:
-            current_library_size: Current number of items in the library
+        Record the current library size. The cache is keyed by each song's
+        embedding text, so new or retagged songs simply miss the cache and get
+        embedded on their own; nothing needs to be thrown away when the
+        library grows.
         """
         cached_size = self.metadata.get("library_size", 0)
-        
-        if current_library_size > cached_size:
-            logger.warning(f"Invalidating cache: library size increased from {cached_size} to {current_library_size}")
-            # Clear cache but keep some entries that are still valid
-            # This is a trade-off: we could keep old embeddings, but to be safe we regenerate
-            self.cache = {}
+        if current_library_size != cached_size:
+            logger.info(f"Library size changed from {cached_size} to {current_library_size}")
             self.metadata["library_size"] = current_library_size
             self._save_cache()
-        elif current_library_size < cached_size:
-            # Library shrunk, update metadata but keep cache
-            logger.info(f"Library size decreased from {cached_size} to {current_library_size}, updating metadata")
-            self.metadata["library_size"] = current_library_size
-            self._save_cache()
-        else:
-            # Library size unchanged, just update the metadata count for accuracy
-            self.metadata["library_size"] = current_library_size
 
-    
     def get_embedding(self, text: str, force_refresh: bool = False) -> Optional[np.ndarray]:
         """
         Get embedding for a text string, using cache if available.
@@ -414,69 +415,50 @@ class EmbeddingManager:
             return 0.0
     
     def find_similar(self, query: str, candidates: List[str], top_k: int) -> List[str]:
-        """
-        Find the top_k most similar candidates to the query using cosine similarity.
-        
-        Args:
-            query: Query string to find similar items for
-            candidates: List of candidate strings
-            top_k: Number of top results to return
-            
-        Returns:
-            List of top_k most similar candidate strings
-        """
-        indices = self.find_similar_indices(query, candidates, top_k)
-        return [candidates[i] for i in indices]
-    
+        """Top_k candidate strings most similar to *query* ([] if embedding fails)."""
+        return [candidates[i] for i in self.find_similar_indices(query, candidates, top_k)]
+
     def find_similar_indices(self, query: str, candidates: List[str], top_k: int) -> List[int]:
+        """Indices of the top_k candidates most similar to *query* ([] if embedding fails)."""
+        return [idx for idx, _ in self.find_similar_scored(query, candidates, top_k)]
+
+    def find_similar_scored(
+        self, query: str, candidates: List[str], top_k: int
+    ) -> List[tuple]:
         """
-        Find the top_k most similar candidates to the query, returning indices instead of strings.
-        
-        Args:
-            query: Query string to find similar items for
-            candidates: List of candidate strings
-            top_k: Number of top results to return
-            
-        Returns:
-            List of indices (0-based) of top_k most similar candidates
+        (index, cosine similarity) for the top_k candidates most similar to
+        *query*, best first. Returns [] when embeddings can't be computed:
+        an arbitrary slice of the list must never pass for semantic matches.
         """
         if not candidates or top_k <= 0:
             return []
-        
-        if len(candidates) <= top_k:
-            return list(range(len(candidates)))
-        
+
         try:
             query_embedding = self.get_embedding(query)
             if query_embedding is None:
-                logger.warning("Failed to get query embedding, returning first top_k indices")
-                return list(range(min(top_k, len(candidates))))
-            
-            # Get embeddings for all candidates in batch
+                logger.warning("Failed to get query embedding; no semantic matches")
+                return []
+
             candidate_embeddings = self.get_embeddings_batch(candidates)
-            
+
             similarities = []
             for idx, candidate_embedding in enumerate(candidate_embeddings):
                 if candidate_embedding is None:
                     continue
-
-                # Check for dimension mismatch
                 if candidate_embedding.shape != query_embedding.shape:
                     logger.warning(f"Dimension mismatch: query {query_embedding.shape} vs candidate {candidate_embedding.shape}. Skipping.")
                     continue
-                
-                similarity = self._cosine_similarity(query_embedding, candidate_embedding)
-                similarities.append((similarity, idx))
-            
-            if not similarities:
-                logger.warning("No valid embeddings generated, returning first top_k indices")
-                return list(range(min(top_k, len(candidates))))
-            
-            # Sort by similarity (descending) and return top_k indices
-            similarities.sort(key=lambda x: x[0], reverse=True)
-            return [idx for _, idx in similarities[:top_k]]
-            
-        except Exception as e:
-            logger.warning(f"Error in find_similar_indices: {e}. Returning first top_k indices.")
-            return list(range(min(top_k, len(candidates))))
+                similarities.append(
+                    (idx, self._cosine_similarity(query_embedding, candidate_embedding))
+                )
 
+            if not similarities:
+                logger.warning("No valid candidate embeddings; no semantic matches")
+                return []
+
+            similarities.sort(key=lambda x: x[1], reverse=True)
+            return similarities[:top_k]
+
+        except Exception as e:
+            logger.warning(f"Error in find_similar_scored: {e}; no semantic matches")
+            return []
