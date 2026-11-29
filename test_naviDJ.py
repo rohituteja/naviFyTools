@@ -1,6 +1,6 @@
 """Plain-assert self-checks for the naviDJ length-trim and fuzzy-artist fixes.
 
-Run:  ./pipenv/bin/python test_naviDJ.py
+Run:  python3 test_naviDJ.py
 No framework, no fixtures -- matches this repo's minimal style.
 """
 
