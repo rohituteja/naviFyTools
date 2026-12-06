@@ -6,6 +6,10 @@ No framework, no fixtures -- matches this repo's minimal style.
 
 import json
 import os
+import configparser
+import runpy
+import subprocess
+import sys
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from tempfile import TemporaryDirectory
@@ -454,6 +458,80 @@ def test_llm_not_found_raises_config_error():
             raise AssertionError("expected LLMConfigError")
 
 
+def test_cli_accepts_all_supported_modes():
+    script = os.path.join(os.path.dirname(__file__), "naviDJ.py")
+    for mode in ("provider", "custom", "openai", "ollama"):
+        # Help exits before configuring clients or touching real services.
+        result = subprocess.run(
+            [sys.executable, script, "--llm_mode", mode, "--help"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+
+
+def test_library_stream_reports_nonzero_exit():
+    import app
+
+    class InlineThread:
+        def __init__(self, target):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    for rc in (0, 7):
+        process = Mock(stdout=StringIO("porter output\n"))
+        process.poll.return_value = rc
+        process.wait.return_value = rc
+        with patch("app.Thread", InlineThread), \
+                patch("app.subprocess.Popen", return_value=process):
+            client = app.app.test_client()
+            task = client.post("/run_library", json={
+                "sync_starred": "n", "sync_playlists": "n",
+                "import_liked": "n", "import_playlists": "n",
+            }).get_json()
+            output = client.get("/stream/" + task["task_id"]).get_data(as_text=True)
+        assert "porter output" in output
+        assert ("ERROR: Library Porter exited with code 7" in output) == (rc == 7)
+        process.wait.assert_called_once()
+        assert task["task_id"] not in app.output_queues
+
+
+def test_spotify_cache_paths_match_from_another_directory():
+    import app
+
+    repo = os.path.dirname(os.path.abspath(__file__))
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict({"spotify": {"client_id": "id", "client_secret": "secret"}})
+    oauth = Mock()
+    oauth.get_cached_token.return_value = {"access_token": "test"}
+    oauth.is_token_expired.return_value = False
+    with TemporaryDirectory() as tmp:
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            for path in (None, "tokens/spotify.json", os.path.join(tmp, "absolute.json")):
+                if path is None:
+                    cfg.remove_option("spotify", "cache_path")
+                else:
+                    cfg.set("spotify", "cache_path", path)
+                expected = os.path.join(repo, path or ".cache-spotify")
+                with patch("app.read_secrets", return_value=cfg), \
+                        patch("app.SpotifyOAuth") as web_oauth:
+                    app.get_spotify_oauth()
+                    assert web_oauth.call_args.kwargs["cache_path"] == expected
+                # Import the porter without triggering its real OAuth login.
+                with patch("configparser.ConfigParser", return_value=cfg), \
+                        patch.object(cfg, "read"), \
+                        patch("spotipy.oauth2.SpotifyOAuth", return_value=oauth) as cli_oauth, \
+                        patch("spotipy.Spotify"), patch("builtins.input", side_effect=AssertionError("unexpected login")):
+                    porter = runpy.run_path(os.path.join(repo, "portLibrary.py"))
+                assert porter["SPOTIFY_CACHE_PATH"] == expected
+                assert cli_oauth.call_args.kwargs["cache_path"] == expected
+        finally:
+            os.chdir(old_cwd)
+
+
 if __name__ == "__main__":
     for fn in [
         test_fuzzy_matches_typod_artist_only,
@@ -487,6 +565,9 @@ if __name__ == "__main__":
         test_generated_playlists_are_not_context,
         test_embedding_failure_returns_no_matches_and_cache_survives_growth,
         test_llm_not_found_raises_config_error,
+        test_cli_accepts_all_supported_modes,
+        test_library_stream_reports_nonzero_exit,
+        test_spotify_cache_paths_match_from_another_directory,
     ]:
         fn()
         print(f"PASS  {fn.__name__}")

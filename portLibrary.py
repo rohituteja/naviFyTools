@@ -36,7 +36,10 @@ SPOTIFY_SCOPE = secrets.get("spotify", "SCOPE", fallback=None)
 SPOTIFY_CLIENT_ID = secrets.get("spotify", "CLIENT_ID", fallback=None)
 SPOTIFY_CLIENT_SECRET = secrets.get("spotify", "CLIENT_SECRET", fallback=None)
 SPOTIFY_REDIRECT_URI = secrets.get("spotify", "REDIRECT_URI", fallback="http://localhost/")
-SPOTIFY_CACHE_PATH = secrets.get("spotify", "CACHE_PATH", fallback=".cache-bidisync")
+SPOTIFY_CACHE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    secrets.get("spotify", "CACHE_PATH", fallback=".cache-spotify"),
+)
 
 SUBSONIC_BASE_URL = secrets.get("subsonic", "BASE_URL", fallback=None)
 SUBSONIC_AUTH_PARAMS = {

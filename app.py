@@ -502,6 +502,9 @@ def run_library():
                         break
                     if output:
                         queue.put(output.strip())
+            rc = process.wait()
+            if rc != 0:
+                queue.put(f"ERROR: Library Porter exited with code {rc}")
         except Exception as e:
             queue.put(f"ERROR: {str(e)}")
         finally:

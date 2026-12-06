@@ -58,31 +58,21 @@ A simple web interface is now available for managing your naviFy tools!
 MUSIC_DIR = <path to your music directory here>
 
 [llm]
-# Set the default LLM backend: "openai", "ollama", or "custom"
-MODE = openai
-# LLM model name (e.g. gpt-4o-mini, qwen3.6:35b, gemma3n:latest)
-MODEL = gpt-4o-mini
+MODE = provider
+# Names of the sections supplying chat and embeddings
+PROVIDER = inference
+MODEL = llama3.2
+EMBEDDING_PROVIDER = inference
+EMBEDDING_MODEL = nomic-embed-text
 # Number of songs to process at once. Lower values reduce token usage but may be slower.
 # Default: 500
 CHUNK_SIZE = 500
 
-[openai]
-OPENAI_KEY = <your-openai-api-key>
-# Recommended: Embedding model for semantic search
-EMBEDDING_MODEL = text-embedding-3-small
-
-[ollama]
-# URL for local Ollama (http://localhost:11434/v1) or Open WebUI (http://localhost:3000/api)
-OLLAMA_BASE = <your-ollama-or-openwebui-url>
-# API Key (Required for Open WebUI, optional for local Ollama)
-API_KEY = <your-api-key>
-# Recommended: Embedding model for semantic search
-EMBEDDING_MODEL = nomic-embed-text
-
-[custom]
-# For OpenAI-compatible APIs
-BASE_URL = <your-custom-api-base-url>
-API_KEY = <your-custom-api-key>
+[inference]
+# OpenAI-compatible base URL, including /v1 where required.
+# This example uses local Ollama; pull the models above before running.
+BASE = http://localhost:11434/v1
+API_KEY = local
 
 [subsonic]
 BASE_URL = <your-subsonic-url>
@@ -100,6 +90,15 @@ SCOPE = user-read-private user-read-playback-state user-library-read user-librar
 ```
 
 An example file for you to use and rename has also been provided.
+Provider sections can point to Ollama, llama.cpp, sglang, OpenAI, or another
+OpenAI-compatible service. For OpenAI, use `BASE = https://api.openai.com/v1`,
+your real `API_KEY`, and OpenAI chat/embedding model names. Chat and embeddings
+may use different provider sections. Model discovery uses `{BASE}/models`.
+
+Legacy CLI modes `openai`, `ollama`, and `custom` remain supported with their
+existing configuration keys. The web settings use the provider format above.
+Relative Spotify `CACHE_PATH` values resolve against the repository directory
+in both the web app and Library Porter; absolute paths are kept unchanged.
 
 - **Get your API keys:**
   - [OpenAI API key](https://platform.openai.com/account/api-keys)
@@ -151,15 +150,17 @@ When using Ollama or OpenAI, you can configure an `EMBEDDING_MODEL` to significa
 - **Cost Efficient**: Drops token usage by up to 90% while maintaining identical playlist quality.
 - **Batch Processing**: Automatically uses batch API calls for local caches to speed up initial library indexing.
 
-**Setup for Ollama:**
+**Setup for Ollama (provider mode):**
 1. Pull an embedding model:
    ```bash
    ollama pull nomic-embed-text
    ```
-2. Add `EMBEDDING_MODEL = nomic-embed-text` to your `[ollama]` section in `secrets.txt`.
+2. Set `EMBEDDING_MODEL = nomic-embed-text` in `[llm]` and point
+   `EMBEDDING_PROVIDER` to your Ollama provider section.
 
-**Setup for OpenAI:**
-1. Add `EMBEDDING_MODEL = text-embedding-3-small` to your `[openai]` section in `secrets.txt`.
+**Setup for OpenAI (provider mode):**
+1. Set `EMBEDDING_MODEL = text-embedding-3-small` in `[llm]` and point
+   `EMBEDDING_PROVIDER` to your OpenAI provider section.
 
 **Embedding Cache:**
 Embeddings are cached locally (e.g., `embeddings_cache_nomic-embed-text.pkl`) to avoid redundant calls. The cache automatically updates if your library grows or you change models.
@@ -180,12 +181,15 @@ Generate a playlist using AI:
 ```bash
 python naviDJ.py --playlist_name "My Playlist" --prompt "energetic summer road trip" --min_songs 40 --chunk_size 500
 ```
+**Warning:** Generating a DJ playlist replaces the contents of an existing
+server playlist with the same name. Use a new name to preserve an existing mix.
+
 - **Arguments**:
   - `--playlist_name`: Name of the playlist (default: naviDJ).
   - `--prompt`: The vibe description (required if not interactive).
   - `--min_songs`: Target number of songs (default: 35).
   - `--chunk_size`: Songs per batch (default: 500). Overrides `secrets.txt`.
-  - `--llm_mode`: Backend to use (`openai` or `ollama`).
+  - `--llm_mode`: Backend to use (`provider`, `openai`, `ollama`, or `custom`). In provider mode, uses the section named by `[llm] PROVIDER`.
   - `--llm_model`: Specific model to use.
 
 #### portLibrary.py
@@ -214,3 +218,14 @@ python portGenres.py /path/to/your/music --dry-run
 
 ## License
 GPL-3.0
+
+## Tests
+
+Run isolated checks without writing to music services:
+
+```bash
+python test_naviDJ.py
+node --test test_app.js
+```
+
+Node.js 18+ is only needed for the dependency-free frontend checks, not to run the app.

@@ -42,6 +42,7 @@ function toggleApiConfig() {
 // Function to fetch and populate models
 async function fetchModels(apiType) {
     const modelSelect = document.getElementById('llmModelSelect');
+    modelSelect.disabled = true; // Don't submit loading/error placeholders.
     modelSelect.innerHTML = '<option value="">Loading models...</option>';
     
     try {
@@ -53,7 +54,7 @@ async function fetchModels(apiType) {
             return;
         }
         
-        if (Array.isArray(result)) {
+        if (Array.isArray(result) && result.length > 0) {
             modelSelect.innerHTML = '<option value="">Select a model...</option>';
             result.forEach(model => {
                 const option = document.createElement('option');
@@ -65,18 +66,15 @@ async function fetchModels(apiType) {
                 modelSelect.appendChild(option);
             });
             
-            // If we have a current model but it wasn't found in the list, 
-            // try to set it anyway (in case of slight naming differences)
+            // Keep the exact saved model even if discovery no longer lists it.
             if (currentLlmModel && !modelSelect.value) {
-                const existingOption = Array.from(modelSelect.options).find(opt => 
-                    opt.value.toLowerCase().includes(currentLlmModel.toLowerCase()) ||
-                    currentLlmModel.toLowerCase().includes(opt.value.toLowerCase())
-                );
-                if (existingOption) {
-                    existingOption.selected = true;
-                    currentLlmModel = existingOption.value;
-                }
+                const option = document.createElement('option');
+                option.value = currentLlmModel;
+                option.textContent = currentLlmModel;
+                option.selected = true;
+                modelSelect.appendChild(option);
             }
+            modelSelect.disabled = false;
         } else {
             modelSelect.innerHTML = '<option value="">No models available</option>';
         }
@@ -94,6 +92,7 @@ async function fetchEmbeddingModels(apiType) {
     // Show/hide based on API type
     if (apiType) {
         embeddingContainer.style.display = 'block';
+        embeddingSelect.disabled = true; // Failed discovery must not clear config.
         embeddingSelect.innerHTML = '<option value="">Loading models...</option>';
         
         // Update the name attribute based on API type
@@ -123,18 +122,15 @@ async function fetchEmbeddingModels(apiType) {
                     embeddingSelect.appendChild(option);
                 });
                 
-                // If we have a current model but it wasn't found in the list, 
-                // try to set it anyway
+                // Keep the exact saved model if it isn't advertised.
                 if (currentEmbeddingModel && !embeddingSelect.value) {
-                    const existingOption = Array.from(embeddingSelect.options).find(opt => 
-                        opt.value.toLowerCase().includes(currentEmbeddingModel.toLowerCase()) ||
-                        currentEmbeddingModel.toLowerCase().includes(opt.value.toLowerCase())
-                    );
-                    if (existingOption) {
-                        existingOption.selected = true;
-                        currentEmbeddingModel = existingOption.value;
-                    }
+                    const option = document.createElement('option');
+                    option.value = currentEmbeddingModel;
+                    option.textContent = currentEmbeddingModel;
+                    option.selected = true;
+                    embeddingSelect.appendChild(option);
                 }
+                embeddingSelect.disabled = false;
             } else {
                 embeddingSelect.innerHTML = '<option value="">No embedding models available</option>';
             }
@@ -1000,7 +996,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 
                 // Get embedding model from appropriate section
-                if (currentLlmMode === 'ollama' && config.ollama && config.ollama.embedding_model) {
+                if (config.llm && config.llm.embedding_model) {
+                    currentEmbeddingModel = config.llm.embedding_model;
+                } else if (currentLlmMode === 'ollama' && config.ollama && config.ollama.embedding_model) {
                     currentEmbeddingModel = config.ollama.embedding_model;
                 } else if (currentLlmMode === 'openai' && config.openai && config.openai.embedding_model) {
                     currentEmbeddingModel = config.openai.embedding_model;

@@ -2727,7 +2727,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--llm_mode",
         type=str,
-        choices=["openai", "ollama"],
+        choices=["provider", "openai", "ollama", "custom"],
         default=DEFAULT_LLM_MODE,
         help="Which LLM backend to use (overrides secrets.txt).",
     )
