@@ -22,6 +22,7 @@ import re
 import unicodedata
 import difflib
 from tqdm import tqdm, trange
+from music_processing import enrich_lyrics, local_song_path, music_root, request_scan
 
 # Applied to every outbound HTTP request so a hung server/network doesn't
 # block the script indefinitely (and so bad credentials fail fast instead of
@@ -48,6 +49,36 @@ SUBSONIC_AUTH_PARAMS = {
     "v": secrets.get("subsonic", "API_VERSION", fallback="1.16.1"),
     "c": secrets.get("subsonic", "CLIENT", fallback="bidisync"),
 }
+LYRICS_ENABLED = secrets.get("lyrics", "enabled", fallback="false").lower() in {"true", "yes", "on", "1"}
+_lyrics_seen = set()
+_lyrics_changed = False
+
+
+def enrich_matched_song(song_id):
+    """Only enrich a matched, exactly mapped local file, never a fuzzy disk guess."""
+    global _lyrics_changed
+    if not LYRICS_ENABLED or song_id in _lyrics_seen:
+        return
+    _lyrics_seen.add(song_id)
+    try:
+        root_dir = music_root(secrets)
+        response = requests.get(
+            f"{SUBSONIC_BASE_URL}/getSong",
+            params={**SUBSONIC_AUTH_PARAMS, "id": song_id}, timeout=HTTP_TIMEOUT,
+        )
+        root = _check_subsonic_response(response, context="getSong for lyrics")
+        if root is None:
+            return
+        song = next((el for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "song"), None)
+        if song is None or not song.get("path"):
+            print("Lyrics skipped: server supplied no local song path.")
+            return
+        path = local_song_path(root_dir, song.get("path"))
+        if enrich_lyrics(path):
+            _lyrics_changed = True
+            print("Added missing lyrics to a matched local song.")
+    except Exception:
+        print("Lyrics skipped: song path is inaccessible/outside MUSIC_DIR, or lyrics unavailable.")
 
 # Set up Spotify API client
 def authenticate_spotify():
@@ -392,6 +423,7 @@ def sync_likes_and_playcounts():
 
             subsonic_id = search_subsonic_song(title, artists)
             if subsonic_id:
+                enrich_matched_song(subsonic_id)
                 if star_subsonic_song(subsonic_id):
                     starred += 1
 
@@ -612,7 +644,7 @@ def parse_arguments():
     parser.add_argument("--playlists", type=str, help="Comma-separated list of playlist names to migrate.")
     return parser.parse_args()
 
-def main():
+def run():
     args = parse_arguments()
 
     # Collect y/n inputs upfront
@@ -665,6 +697,7 @@ def main():
                 alb = item['track']['album']['name']
                 sid = search_subsonic_song(tn, artists)
                 if sid:
+                    enrich_matched_song(sid)
                     ids.append(sid)
                 else:
                     missing_albums[alb] = missing_albums.get(alb, 0) + 1
@@ -685,6 +718,21 @@ def main():
         print("\nTop 10 missing songs:")
         for sn, cnt in sorted(missing_songs.items(), key=lambda x: x[1], reverse=True)[:10]:
             print(f"  - {sn}: {cnt}")
+
+def main():
+    global _lyrics_changed
+    _lyrics_seen.clear()
+    _lyrics_changed = False
+    try:
+        run()
+    finally:
+        if _lyrics_changed:
+            try:
+                request_scan(secrets)
+                print("Navidrome scan requested for added lyrics.")
+            except Exception:
+                print("Lyrics added; scan request failed. Scan Navidrome manually.")
+
 
 if __name__ == "__main__":
     main()

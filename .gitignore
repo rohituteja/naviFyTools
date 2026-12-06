@@ -20,3 +20,6 @@ skills-lock.json
 handoff.txt
 rebuild_cache.py
 *.pkl.bak*
+
+# Uploaded originals awaiting processing or manual recovery
+uploads/

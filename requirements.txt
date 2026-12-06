@@ -8,3 +8,4 @@ mutagen
 configparser
 flask
 numpy
+Pillow>=10.1

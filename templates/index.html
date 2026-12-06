@@ -110,9 +110,47 @@
                         <div id="customConfig" class="config-section mb-2" style="display: none;"></div>
                         </div>
 
+                        <!-- Music library, lyrics, and Rockbox export -->
+                        {% set lyrics_enabled = config.get('lyrics', 'enabled', fallback='false').lower() in ['true', 'yes', 'on', '1'] %}
+                        <div class="config-section mb-2">
+                            <h5>Music Library</h5>
+                            <div class="mb-3">
+                                <label class="form-label" for="musicDirInput">Lossless Library Folder</label>
+                                <input type="text" class="form-control" id="musicDirInput" name="music_directory.music_dir"
+                                    value="{{ config.get('music_directory', 'music_dir', fallback='') }}" placeholder="/srv/music">
+                                <small class="form-text">Absolute path on the server to the master library Navidrome
+                                    scans. Uploads are added here.</small>
+                            </div>
+                            <div class="form-check form-switch d-flex align-items-center mb-3">
+                                <input type="hidden" name="lyrics.enabled" value="false">
+                                <input class="form-check-input" type="checkbox" role="switch" id="lyricsToggle"
+                                    name="lyrics.enabled" value="true" {% if lyrics_enabled %}checked{% endif %}>
+                                <label class="form-check-label ms-3 mb-0" for="lyricsToggle">Fetch Missing Lyrics</label>
+                            </div>
+                            <small class="form-text d-block mb-3">Looks up lyrics on LRCLIB for uploads and songs
+                                matched by library porter. Existing lyrics are kept.</small>
+                        </div>
+                        <div class="config-section mb-2">
+                            <h5>Rockbox Export</h5>
+                            <div class="row">
+                                <div class="col-md-6 mb-3">
+                                    <label class="form-label" for="rockboxSourceInput">Lossless Source Folder</label>
+                                    <input type="text" class="form-control" id="rockboxSourceInput" name="rockbox.source_dir"
+                                        value="{{ config.get('rockbox', 'source_dir', fallback='') }}" placeholder="D:\Music\Lossless">
+                                </div>
+                                <div class="col-md-6 mb-3">
+                                    <label class="form-label" for="rockboxOutputInput">Opus Output Folder</label>
+                                    <input type="text" class="form-control" id="rockboxOutputInput" name="rockbox.output_dir"
+                                        value="{{ config.get('rockbox', 'output_dir', fallback='') }}" placeholder="D:\Stuff\Audio\_OPUSLIBRARY">
+                                </div>
+                            </div>
+                            <small class="form-text d-block mb-3">Used by <code>export_rockbox.py</code> on the machine
+                                that runs the export. Leave blank on the home server.</small>
+                        </div>
+
                         <!-- Other Configuration Sections -->
                         {% for section in config.sections() %}
-                        {% if section not in ['llm', 'openai', 'ollama', 'custom'] %}
+                        {% if section not in ['llm', 'openai', 'ollama', 'custom', 'music_directory', 'lyrics', 'rockbox'] %}
                         <div class="config-section mb-2">
                             <h5>{{ section }}</h5>
                             {% for key, value in config[section].items() %}
@@ -145,6 +183,9 @@
             </li>
             <li class="nav-item">
                 <a class="nav-link" data-bs-toggle="tab" href="#libraryTab"><b>library porter</b></a>
+            </li>
+            <li class="nav-item">
+                <a class="nav-link" data-bs-toggle="tab" href="#uploadTab"><b>upload music</b></a>
             </li>
             <li class="nav-item">
                 <a class="nav-link" data-bs-toggle="tab" href="#historyTab"><b>history</b></a>
@@ -297,6 +338,67 @@
                     <button type="submit" class="btn btn-primary"><b>run library porter</b></button>
                 </form>
                 <div class="output-container d-none" id="libraryOutput"></div>
+            </div>
+
+            <div id="uploadTab" class="tab-pane fade">
+                <div class="card mb-4">
+                    <div class="card-header">
+                        <h5 class="mb-0"><b>import destination</b></h5>
+                    </div>
+                    <div class="card-body">
+                        {% set music_dir = config.get('music_directory', 'music_dir', fallback='') %}
+                        {% set lyrics_on = config.get('lyrics', 'enabled', fallback='false').lower() in ['true', 'yes', 'on', '1'] %}
+                        <div class="upload-status">
+                            {% if music_dir %}
+                            <span class="text-success">importing to</span> <code>{{ music_dir }}</code>
+                            {% else %}
+                            <span class="text-warning">set a lossless library folder in configuration settings before uploading.</span>
+                            {% endif %}
+                        </div>
+                        <div class="upload-meta">
+                            genres overwritten from MusicBrainz &middot; lyrics {{ 'on' if lyrics_on else 'off' }} &middot;
+                            audio is never re-encoded &middot;
+                            existing files are never replaced
+                        </div>
+                    </div>
+                </div>
+
+                <form id="uploadForm" enctype="multipart/form-data">
+                    <label for="musicFiles" class="upload-dropzone" id="uploadDropzone">
+                        <input id="musicFiles" name="files" type="file" multiple class="visually-hidden"
+                            accept=".flac,.wav,.aif,.aiff,.m4a,.ape,.wv,.tta">
+                        <span class="upload-dropzone-title">drop lossless files here or <span>browse</span></span>
+                        <span class="upload-dropzone-hint">FLAC, ALAC, WAV, AIFF, APE, WavPack, or TTA &middot;
+                            tagged with title, artist, and album &middot; up to 2 GiB per batch</span>
+                    </label>
+                    <div id="uploadSelection" class="d-none">
+                        <div class="upload-selection-summary">
+                            <span id="uploadSelectionSummary"></span>
+                            <a href="#" id="uploadClear" class="raw-log-toggle">clear</a>
+                        </div>
+                        <ul id="uploadFileList" class="upload-file-list"></ul>
+                    </div>
+                    <button id="uploadSubmit" type="submit" class="btn btn-primary mt-3"><b>upload and import</b></button>
+                </form>
+
+                <div id="uploadProgressPanel" class="dj-panel d-none">
+                    <div id="uploadStage" class="stage-current"></div>
+                    <div class="progress upload-progress" id="uploadProgress">
+                        <div class="progress-bar" id="uploadProgressBar" style="width: 0%"></div>
+                    </div>
+                    <div id="uploadStats" class="dj-stats d-none"></div>
+                </div>
+
+                <div id="uploadResultPanel" class="dj-panel d-none">
+                    <h6>files</h6>
+                    <ul id="uploadResults" class="upload-results"></ul>
+                    <div id="uploadNotes" class="upload-notes d-none"></div>
+                </div>
+
+                <div class="mt-2">
+                    <a href="#" id="uploadRawLogToggle" class="raw-log-toggle">show raw log &#9656;</a>
+                    <div class="output-container d-none" id="uploadOutput" role="status" aria-live="polite"></div>
+                </div>
             </div>
 
             <!-- History Tab -->

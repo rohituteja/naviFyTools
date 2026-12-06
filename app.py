@@ -13,10 +13,19 @@ from openai import OpenAI
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 import json
+from pathlib import Path
+import shutil
+import tempfile
+import uuid
+from urllib.parse import urlparse
+from werkzeug.utils import secure_filename
+import music_processing
 from ollama_utils import normalize_ollama_url
 
 app = Flask(__name__)
 app.secret_key = os.urandom(24)  # Required for session management
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 ** 3  # 2 GiB per upload request
+upload_lock = Lock()
 
 # Import your existing scripts
 import naviDJ
@@ -84,6 +93,17 @@ def masked_secrets():
     configured. Non-secret settings pass through unchanged.
     """
     secrets = read_secrets()
+    # Show new settings even when upgrading an existing secrets.txt.
+    for section, fields in {
+        "music_directory": {"music_dir": ""},
+        "lyrics": {"enabled": "false"},
+        "rockbox": {"source_dir": "", "output_dir": ""},
+    }.items():
+        if not secrets.has_section(section):
+            secrets.add_section(section)
+        for key, default in fields.items():
+            if not secrets.has_option(section, key):
+                secrets.set(section, key, default)
     masked = configparser.ConfigParser(interpolation=None)
     flags = {}
     for section in secrets.sections():
@@ -512,6 +532,93 @@ def run_library():
 
     Thread(target=run).start()
     return jsonify({"task_id": task_id})
+
+
+@app.route('/upload_music', methods=['POST'])
+def upload_music():
+    # This app is private/LAN-only, but reject cross-site browser submissions.
+    origin = request.headers.get("Origin")
+    if (origin and urlparse(origin).netloc != request.host) or request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return jsonify({"message": "Cross-site uploads are not allowed."}), 403
+    config = read_secrets()
+    try:
+        root = music_processing.music_root(config)
+        upload_root = Path(app.config.get("UPLOAD_ROOT", os.path.join(APP_DIR, "uploads"))).resolve()
+        if upload_root.is_relative_to(root):
+            raise ValueError("Upload staging must be outside MUSIC_DIR.")
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+    if not upload_lock.acquire(blocking=False):
+        return jsonify({"message": "An upload/import is already running. Wait for it to finish."}), 409
+    batch = None
+    started = False
+    try:
+        files = request.files.getlist("files")
+        if not files or not any(f.filename for f in files):
+            return jsonify({"message": "Choose one or more lossless audio files."}), 400
+        upload_root.mkdir(parents=True, exist_ok=True)
+        batch = Path(tempfile.mkdtemp(prefix="batch-", dir=upload_root))
+        sources = []
+        for index, file in enumerate(files):
+            name = secure_filename(file.filename or "") or "untitled"
+            source = batch / f"{index:04d}-{name}"
+            file.save(source)
+            sources.append(source)
+        task_id = "upload_" + uuid.uuid4().hex
+        queue = Queue()
+        output_queues[task_id] = queue
+        lyrics = config.get("lyrics", "enabled", fallback="false").lower() in {"true", "yes", "on", "1"}
+
+        def run():
+            counts = {"imported": 0, "skipped": 0, "failed": 0}
+            log = lambda message: queue.put(" ".join(str(message).splitlines()))
+            try:
+                for source in sources:
+                    try:
+                        status = music_processing.import_track(source, root, lyrics=lyrics, log=log)
+                        counts[status] += 1
+                        log(f"{status}: {source.name}")
+                        if status == "imported":
+                            try:
+                                source.unlink()
+                            except OSError:
+                                log("Imported, but original upload could not be removed from staging.")
+                    except Exception as exc:
+                        counts["failed"] += 1
+                        log(f"failed: {source.name} ({exc})")
+                if counts["imported"]:
+                    try:
+                        music_processing.request_scan(config)
+                        log("Navidrome scan requested. Wait for indexing before running Library Porter.")
+                    except Exception:
+                        log("Warning: files imported, but scan request failed. Start a Navidrome scan manually.")
+                if any(batch.iterdir()):
+                    log(f"Retained uploads for recovery: {batch}")
+                else:
+                    batch.rmdir()
+            except Exception:
+                log(f"Import interrupted. Check retained uploads in {batch}.")
+            finally:
+                app.logger.info("Import %s finished: %s", task_id, counts)
+                queue.put("IMPORT_JSON:" + json.dumps(counts))
+                queue.put(None)
+                upload_lock.release()
+
+        Thread(target=run, daemon=True).start()
+        started = True
+        return jsonify({"task_id": task_id}), 202
+    finally:
+        if not started:
+            if batch:
+                # This directory contains only this request's uploaded files.
+                shutil.rmtree(batch, ignore_errors=True)
+            upload_lock.release()
+
+
+@app.errorhandler(413)
+def upload_too_large(error):
+    return jsonify({"message": "Upload is too large. Send smaller batches (maximum 2 GiB per request)."}), 413
+
 
 @app.route('/stream/<task_id>')
 def stream(task_id):
