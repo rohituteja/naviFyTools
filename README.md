@@ -52,7 +52,10 @@ A simple web interface is now available for managing your naviFy tools!
 1. **Clone this repo**
 2. **Install dependencies**
    - Python 3.10+
-   - `pip install -r requirements.txt`
+   - Use a virtual environment: `python3 -m venv .venv`, then
+     `source .venv/bin/activate` and `python -m pip install -r requirements.txt`.
+     Do not run `pip install -r requirements.txt` against a PEP 668 system Python
+     or bypass its externally-managed protection.
    - For uploads, lyrics enrichment, and Rockbox export: install **FFmpeg and ffprobe**
      on PATH. The export needs an FFmpeg build with the **libopus** encoder.
      The foobar2000 GUI/encoder bundle alone is not sufficient.
@@ -60,8 +63,12 @@ A simple web interface is now available for managing your naviFy tools!
 
 ```ini
 [music_directory]
-# Existing absolute master lossless folder, required for uploads/local lyrics.
-MUSIC_DIR = /srv/music
+# Existing absolute master lossless folder, inside MUSIC_FOLDER.
+MUSIC_DIR = /srv/music/_FLACS
+
+[navidrome]
+# Same tree as Navidrome's MusicFolder, absolute, existing, and never /.
+MUSIC_FOLDER = /srv/music
 
 [lyrics]
 ENABLED = false
@@ -90,6 +97,7 @@ API_KEY = local
 
 [subsonic]
 BASE_URL = <your-subsonic-url>
+# Admin user required for startScan after imports/lyrics additions.
 USER = <your-username>
 PASSWORD = <your-password>
 API_VERSION = 1.16.1
@@ -224,8 +232,11 @@ python portGenres.py /path/to/your/music --dry-run
 
 ### Home-server lossless uploads
 
-1. In web configuration, set `music_directory.music_dir` to the **existing absolute
-   master library folder** and save. No fallback to the repository or its parent.
+1. In web configuration, set `navidrome.music_folder` to Navidrome's **existing
+   absolute MusicFolder** and `music_directory.music_dir` to the **existing absolute
+   master lossless folder inside it**, then save. Neither may be `/`. For example,
+   use `/srv/music` and `/srv/music/_FLACS`. No fallback to the repository or its
+   parent. Each upload batch logs the resolved `MUSIC_DIR`.
 2. The naviFyTools process needs write access to that folder. Navidrome must scan the
    same tree. In containers, mount it into both applications.
 3. Open **upload music**, select tagged lossless files, and upload. Supported:
@@ -235,7 +246,7 @@ python portGenres.py /path/to/your/music --dry-run
 4. Files are staged in this repository's ignored `uploads/batch-*` directories,
    outside the music tree. Audio is fully decoded for validation, then copied,
    **never re-encoded**. Imported files use
-   `Album Artist/Album/NN - Title.ext` (disc 2+ gets a disc prefix; missing track
+   `Album Artist - Album/NN - Title.ext` (disc 2+ gets a disc prefix; missing track
    numbers omit the prefix). Filenames are sanitized for Windows too.
 5. Attached artwork stays unchanged. An optional full-resolution `cover.jpg`
    is extracted without Rockbox resizing. Existing audio, covers, and sidecars
@@ -248,11 +259,16 @@ python portGenres.py /path/to/your/music --dry-run
 7. The result reports imported/skipped/failed files and requests a Navidrome scan.
    Wait for indexing, then run Library Porter again to match newly available music.
    Scan failure is a warning; imported audio remains in the library.
+   The configured Subsonic user must be a Navidrome **admin** for `startScan`.
 
 Maximum **2 GiB per request**, one active upload/import per Flask process. Reverse
 proxies may need larger upload limits and timeouts, and SSE buffering disabled.
 Use the existing single-process app; this is not a distributed job runner.
-Allow disk space for staging, a processing copy, and a destination copy.
+Allow disk space for staging, a processing copy, and a destination copy. FFmpeg,
+lyrics, and import processing use temporary directories, normally `/tmp`; reserve
+several GiB there for a 2 GiB upload (including processing/tagging copies), not
+just on the music filesystem. If needed, set `TMPDIR` to a spacious directory
+outside the scanned tree before starting the process.
 Atomic no-overwrite publication needs hard-link support **within the destination
 filesystem** (usual local Linux/macOS/NTFS filesystems). Unsupported/read-only
 destinations fail safely; no overwrite fallback is used.
@@ -267,6 +283,12 @@ disconnects do not cancel server-side work. Existing library files are never del
 application login, and uploads/settings can write files. Cross-site upload
 checks are not a substitute for authentication.
 
+**Never run the web app from `MUSIC/naviFyTools` or any other directory inside
+Navidrome's scanned music tree.** Keep the repository, upload staging, and
+temporary files outside that tree. Verify the Navidrome service account can read
+an imported file before enabling routine uploads; these instructions do not
+change service configuration or permissions automatically.
+
 ### Shared lyrics
 
 Set `lyrics.enabled = true` in configuration to opt in. Requests send the track's
@@ -275,13 +297,19 @@ not the audio. No API key is needed. Requests are sequential and throttled;
 429/503 responses honor `Retry-After`. No fuzzy lyrics search is used.
 
 - Preserve existing embedded lyrics or same-basename `.lrc`/`.txt` lyrics.
-- Save synced lyrics as `.lrc`; plain-only lyrics use `.txt`. Plain text is also
-  embedded where the format supports it, without re-encoding audio.
+- Save synced lyrics as `.lrc`; plain-only lyrics use `.txt`. Uploads also embed
+  plain text on their private processing copy where supported, without re-encoding.
+  Library Porter writes **sidecars only** and never rewrites the master audio.
 - Missing/instrumental lyrics, API errors, and unwritable tags are nonfatal.
 - Spotify-to-local likes and playlist imports enrich each matched song once per
   run. The server's `getSong` path must map exactly inside the configured
-  `MUSIC_DIR`; inaccessible, missing, or escaping paths are skipped. No
+  `MUSIC_FOLDER`, not relative to `MUSIC_DIR`; inaccessible, missing, or escaping paths are skipped. No
   filename guessing or server-to-local path-prefix replacement is attempted.
+- In Navidrome's **Players** UI, enable **Report Real Path** for the player named
+  by `[subsonic] CLIENT` only. Do not enable global `Subsonic.DefaultReportRealPath`.
+  Before enabling routine lyrics enrichment, verify one `getSong` returns a real
+  path such as `_FLACS/Album Artist - Album/01 - Song.flac`, relative to MusicFolder.
+  Synthetic paths cannot locate the file; Porter logs the player-setting hint.
 - Library Porter requests one scan after adding lyrics. Navidrome/client lyrics
   display depends on their version and `LyricsPriority` configuration.
 
@@ -300,7 +328,10 @@ Or save `rockbox.source_dir` and `rockbox.output_dir` in the configuration on
 another config file. The default is `secrets.txt` beside the script.
 
 - Opus **VBR 128 kbps**, with tags and attached pictures transferred.
-- Preset naming: `Album Artist - Album/Title.opus`.
+- Preset naming: `Album Artist - Album/NN - Title.opus`, matching imports (same
+  disc-prefix and missing-track rules). If migrating from the old `Title.opus`
+  layout, clear the **export-only OUTPUT_DIR** and re-export once to avoid
+  duplicates. Never clear the lossless source or master library.
 - Rockbox `cover.jpg`: **200×200 RGB baseline/non-progressive JPEG**. This affects
   only export sidecars, never master artwork. Original attached art is transferred.
   Existing folder art is used if no embedded picture is available.

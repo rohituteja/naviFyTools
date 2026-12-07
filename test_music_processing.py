@@ -26,6 +26,10 @@ import requests
 import music_processing as music
 import export_rockbox
 
+# These production modules read configuration at import time. Keep tests isolated.
+with patch("configparser.ConfigParser.read"):
+    import portGenres
+
 REAL_APPLY_GENRES = music.apply_genres
 
 
@@ -84,6 +88,7 @@ class AudioFixture(unittest.TestCase):
         self.config = configparser.ConfigParser(interpolation=None)
         self.config.read_dict({
             "music_directory": {"music_dir": str(self.library)},
+            "navidrome": {"music_folder": str(self.root)},
             "lyrics": {"enabled": "false"},
             "subsonic": {"base_url": "https://example.invalid/rest", "user": "test", "password": "test"},
         })
@@ -103,7 +108,7 @@ class AudioFixture(unittest.TestCase):
         return cls.sample
 
     def target(self):
-        return self.library / "Album Artist" / "Album" / "01 - Song.flac"
+        return self.library / "Album Artist - Album" / "01 - Song.flac"
 
     def import_sample(self, **kwargs):
         return music.import_track(self.sample, self.library, log=self.messages.append, **kwargs)
@@ -113,6 +118,21 @@ class AudioFixture(unittest.TestCase):
 
 
 class AudioTests(AudioFixture):
+    def test_import_twice_skips_the_library_layout(self):
+        self.assertEqual(self.import_sample(), "imported")
+        before = self.target().read_bytes()
+        self.assertEqual(self.import_sample(), "skipped")
+        self.assertEqual(self.target().read_bytes(), before)
+        self.assertEqual(list(self.library.rglob("*.flac")), [self.target()])
+
+    def test_relative_name_uses_one_flat_layout_with_track_and_disc_prefixes(self):
+        track = music.inspect_audio(self.sample)
+        self.assertEqual(track.relative_name(".opus"), ("Album Artist - Album", "01 - Song.opus"))
+        track.tags["disc"] = "2/2"
+        self.assertEqual(track.relative_name(".flac"), ("Album Artist - Album", "2-01 - Song.flac"))
+        track.tags.clear()
+        self.assertEqual(track.relative_name(".flac"), ("Album Artist - Album", "Song.flac"))
+
     def test_lossless_import_is_byte_identical_and_keeps_full_size_artwork(self):
         before = digest(self.sample)
         self.assertEqual(self.import_sample(), "imported")
@@ -187,10 +207,54 @@ class AudioTests(AudioFixture):
 
     def test_rejects_truncated_file_during_full_decode(self):
         data = self.sample.read_bytes()
-        self.sample.write_bytes(data[:len(data) // 2])
-        with self.assertRaises(ValueError):
-            self.import_sample()
-        self.assertEqual(list(self.library.iterdir()), [])
+        self.assertGreater(len(data), 40000)
+        for cut in (len(data) // 2, len(data) - 20000):
+            with self.subTest(cut=cut):
+                self.sample.write_bytes(data[:cut])
+                with self.assertRaises(ValueError):
+                    self.import_sample()
+                self.assertEqual(list(self.library.iterdir()), [])
+
+    def test_full_files_pass_sample_count_validation_including_aiff(self):
+        aiff = self.sample.with_suffix(".aiff")
+        music.run_audio(["ffmpeg", "-nostdin", "-v", "error", "-i", str(self.sample), "-vn",
+                         "-map_metadata", "0", "-c:a", "pcm_s24be", str(aiff)])
+        audio = AIFF(aiff)
+        audio.add_tags()
+        audio.tags.add(TPE1(encoding=3, text=["Artist"]))
+        audio.tags.add(TALB(encoding=3, text=["Album"]))
+        audio.save()
+        for path in (self.sample, aiff):
+            with self.subTest(suffix=path.suffix):
+                self.assertEqual(music.inspect_audio(path, decode=True).duration, 3)
+
+    def test_decode_without_sample_count_is_rejected(self):
+        real_run = music.run_audio
+        def run(args, **kwargs):
+            result = real_run(args, **kwargs)
+            if args[0] == "ffmpeg":
+                result.stderr = b"no sample count"
+            return result
+        with patch.object(music, "run_audio", side_effect=run):
+            with self.assertRaisesRegex(ValueError, "sample count"):
+                music.inspect_audio(self.sample, decode=True)
+
+    def test_decoded_sample_count_tolerance_boundary(self):
+        real_run = music.run_audio
+        minimum = 3 * 96000 - 96000 // 1000
+        for count in (minimum, minimum - 1):
+            with self.subTest(count=count):
+                def run(args, **kwargs):
+                    result = real_run(args, **kwargs)
+                    if args[0] == "ffmpeg":
+                        result.stderr = f"Number of samples: {count}".encode()
+                    return result
+                with patch.object(music, "run_audio", side_effect=run):
+                    if count == minimum:
+                        music.inspect_audio(self.sample, decode=True)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "incomplete"):
+                            music.inspect_audio(self.sample, decode=True)
 
     def test_paths_are_sanitized_and_escaped_symlink_is_rejected(self):
         audio = FLAC(self.sample)
@@ -221,14 +285,49 @@ class AudioTests(AudioFixture):
         self.assertEqual([p.name for p in self.library.iterdir()], ["file.flac"])
 
     def test_music_dir_is_required_and_must_be_existing_absolute_path(self):
-        for value in ("", "relative", str(self.root / "missing")):
+        for value in ("", "relative", str(self.root / "missing"), "/"):
             self.config["music_directory"]["music_dir"] = value
             with self.assertRaises(ValueError):
                 music.music_root(self.config)
 
+    def test_music_dir_must_be_inside_existing_non_root_music_folder(self):
+        self.config["navidrome"]["music_folder"] = str(self.library)
+        self.assertEqual(music.music_root(self.config), self.library.resolve())
+        self.config["music_directory"]["music_dir"] = str(self.source)
+        with self.assertRaisesRegex(ValueError, "inside"):
+            music.music_root(self.config)
+        self.config["music_directory"]["music_dir"] = str(self.library)
+        for folder in ("", "relative", str(self.root / "missing"), "/"):
+            with self.subTest(folder=folder):
+                self.config["navidrome"]["music_folder"] = folder
+                with self.assertRaises(ValueError):
+                    music.music_root(self.config)
+        self.config.remove_section("navidrome")
+        with self.assertRaises(ValueError):
+            music.music_root(self.config)
+
+    def test_music_dir_resolved_symlink_cannot_escape_music_folder(self):
+        self.config["navidrome"]["music_folder"] = str(self.library)
+        link = self.library / "escape"
+        link.symlink_to(self.source, target_is_directory=True)
+        self.config["music_directory"]["music_dir"] = str(link)
+        with self.assertRaisesRegex(ValueError, "inside"):
+            music.music_root(self.config)
+
+    def test_porter_lyrics_never_touch_master(self):
+        before_bytes = self.sample.read_bytes()
+        before = self.sample.stat()
+        self.assertTrue(music.enrich_lyrics(self.sample, client=self.client()))
+        after = self.sample.stat()
+        self.assertEqual(self.sample.read_bytes(), before_bytes)
+        for field in ("st_ino", "st_uid", "st_gid", "st_mode", "st_mtime_ns"):
+            self.assertEqual(getattr(after, field), getattr(before, field), field)
+        self.assertEqual(self.sample.with_suffix(".lrc").read_text(), LYRICS["syncedLyrics"])
+        self.assertNotIn("lyrics", FLAC(self.sample))
+
     def test_adds_timed_sidecar_and_plain_embedded_lyrics_without_reencoding(self):
         audio_before = self.decoded_digest(self.sample)
-        self.assertTrue(music.enrich_lyrics(self.sample, client=self.client()))
+        self.assertTrue(music.enrich_lyrics(self.sample, embed=True, client=self.client()))
         self.assertEqual(self.sample.with_suffix(".lrc").read_text(), LYRICS["syncedLyrics"])
         self.assertEqual(FLAC(self.sample)["lyrics"], [LYRICS["plainLyrics"]])
         self.assertEqual(self.decoded_digest(self.sample), audio_before)
@@ -236,12 +335,12 @@ class AudioTests(AudioFixture):
 
     def decoded_digest(self, path):
         return music.run_audio(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
-                                "-map", "0:a:0", "-f", "md5", "-"])
+                                "-map", "0:a:0", "-f", "md5", "-"]).stdout
 
     def test_plain_fallback_and_preserve_existing_lyrics(self):
         data = {**LYRICS, "syncedLyrics": None}
         client = self.client(data)
-        self.assertTrue(music.enrich_lyrics(self.sample, client=client))
+        self.assertTrue(music.enrich_lyrics(self.sample, embed=True, client=client))
         self.assertEqual(self.sample.with_suffix(".txt").read_text(), data["plainLyrics"])
         before = digest(self.sample)
         self.assertFalse(music.enrich_lyrics(self.sample, client=client))
@@ -267,7 +366,7 @@ class AudioTests(AudioFixture):
             Path(audio.filename).write_bytes(b"bad write")
             raise OSError("read-only")
         with patch("music_processing.set_plain_lyrics", side_effect=bad_save):
-            self.assertTrue(music.enrich_lyrics(self.sample, client=self.client(), log=self.messages.append))
+            self.assertTrue(music.enrich_lyrics(self.sample, embed=True, client=self.client(), log=self.messages.append))
         self.assertEqual(digest(self.sample), before)
         self.assertTrue(self.sample.with_suffix(".lrc").exists())
         self.assertFalse(list(self.source.glob(".navify-*")))
@@ -356,7 +455,7 @@ class AudioTests(AudioFixture):
         audio.save()
         before = {p.name: digest(p) for p in self.source.iterdir()}
         self.assertEqual(export_rockbox.export_track(self.sample, self.output), "exported")
-        target = self.output / "Album Artist - Album" / "Song.opus"
+        target = self.output / "Album Artist - Album" / "01 - Song.opus"
         audio = OggOpus(target)
         for tag in ("title", "artist", "album", "albumartist", "date", "description", "lyrics"):
             self.assertEqual(audio[tag], FLAC(self.sample)[tag])
@@ -382,6 +481,27 @@ class AudioTests(AudioFixture):
         with Image.open(self.output / "Album Artist - Album" / "cover.jpg") as image:
             self.assertEqual(image.size, (200, 200))
 
+    def test_rockbox_failed_audio_publish_leaves_no_orphan_companions(self):
+        self.sample.with_suffix(".lrc").write_text(LYRICS["syncedLyrics"])
+        self.sample.with_suffix(".txt").write_text(LYRICS["plainLyrics"])
+        real_publish = music.publish
+        def publish(source, target):
+            if Path(target).suffix == ".opus":
+                raise OSError("audio publication failed")
+            return real_publish(source, target)
+        with patch.object(export_rockbox, "publish", side_effect=publish):
+            with self.assertRaisesRegex(OSError, "audio publication failed"):
+                export_rockbox.export_track(self.sample, self.output)
+        self.assertFalse(any(p.is_file() for p in self.output.rglob("*")))
+
+    def test_rockbox_audio_publish_race_skips_companions(self):
+        self.sample.with_suffix(".lrc").write_text(LYRICS["syncedLyrics"])
+        with patch.object(export_rockbox, "publish", return_value=False) as publish:
+            self.assertEqual(export_rockbox.export_track(self.sample, self.output), "skipped")
+        self.assertEqual(publish.call_count, 1)
+        self.assertEqual(publish.call_args.args[1].suffix, ".opus")
+        self.assertFalse(any(p.is_file() for p in self.output.rglob("*")))
+
     def test_real_export_cli_and_non_overlapping_folder_guard(self):
         config = self.root / "config.ini"
         config.write_text("")
@@ -400,7 +520,8 @@ class AudioTests(AudioFixture):
 class WebTests(AudioFixture):
     def setUp(self):
         super().setUp()
-        import app
+        with patch("configparser.ConfigParser.read"):
+            import app
         self.web = app
         self.config_path = self.root / "config.ini"
         with self.config_path.open("w") as file:
@@ -432,6 +553,7 @@ class WebTests(AudioFixture):
             counts, messages = self.result(self.upload())
         self.assertEqual(counts, {"imported": 1, "skipped": 0, "failed": 0})
         self.assertTrue(self.target().exists())
+        self.assertEqual(messages.count(f"Resolved MUSIC_DIR: {self.library.resolve()}"), 1)
         scan.assert_called_once()
         self.assertEqual(list((self.root / "uploads").iterdir()), [])
 
@@ -472,23 +594,30 @@ class WebTests(AudioFixture):
         self.assertFalse(self.web.upload_lock.locked())
 
     def test_new_settings_appear_on_existing_configs_and_round_trip(self):
+        self.config.remove_section("navidrome")
+        with self.config_path.open("w") as file:
+            self.config.write(file)
         page = self.client_app.get("/").get_data(as_text=True)
         self.assertIn('id="uploadForm"', page)
         self.assertIn('name="rockbox.source_dir"', page)
         self.assertIn('name="lyrics.enabled"', page)
+        self.assertIn('name="navidrome.music_folder"', page)
         self.assertEqual(self.client_app.post("/update_config", json={
             "music_directory": {"music_dir": str(self.library)},
+            "navidrome": {"music_folder": str(self.root)},
             "lyrics": {"enabled": "true"}, "rockbox": {"source_dir": "D:\\Lossless", "output_dir": "D:\\Opus"},
         }).status_code, 200)
         config = music.load_config(self.config_path)
         self.assertEqual(config.get("rockbox", "output_dir"), "D:\\Opus")
+        self.assertEqual(config.get("navidrome", "music_folder"), str(self.root))
         self.assertTrue(config.getboolean("lyrics", "enabled"))
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Install ffmpeg/ffprobe")
-class PorterTests(unittest.TestCase):
+class PorterTests(AudioFixture):
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         with patch("spotipy.oauth2.SpotifyOAuth") as oauth, patch("spotipy.Spotify"), \
              patch("configparser.ConfigParser.read"):
             oauth.return_value.get_cached_token.return_value = {"access_token": "mock"}
@@ -498,19 +627,21 @@ class PorterTests(unittest.TestCase):
             spec.loader.exec_module(cls.porter)
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.song = self.root / "song.flac"
-        self.song.write_bytes(b"mock audio")
+        super().setUp()
+        self.song = self.root / "_FLACS" / "Album Artist - Album" / "01 - Song.flac"
+        self.song.parent.mkdir(parents=True)
+        shutil.copy2(self.sample, self.song)
         self.porter.secrets = configparser.ConfigParser()
-        self.porter.secrets.read_dict({"music_directory": {"music_dir": str(self.root)}})
+        self.porter.secrets.read_dict({
+            "music_directory": {"music_dir": str(self.root / "_FLACS")},
+            "navidrome": {"music_folder": str(self.root)},
+        })
         self.porter.LYRICS_ENABLED = True
         self.porter._lyrics_seen.clear()
         self.porter._lyrics_changed = False
 
     def test_porter_maps_getsong_path_and_enriches_only_once_per_id(self):
-        song = ET.fromstring('<subsonic-response><song path="song.flac"/></subsonic-response>')
+        song = ET.fromstring('<subsonic-response><song path="_FLACS/Album Artist - Album/01 - Song.flac"/></subsonic-response>')
         with patch.object(self.porter, "_check_subsonic_response", return_value=song), \
              patch("requests.get") as get, patch.object(self.porter, "enrich_lyrics", return_value=True) as enrich:
             self.porter.enrich_matched_song("id")
@@ -518,6 +649,32 @@ class PorterTests(unittest.TestCase):
         enrich.assert_called_once_with(self.song.resolve())
         get.assert_called_once()
         self.assertTrue(self.porter._lyrics_changed)
+
+    def test_porter_real_path_writes_sidecar_without_changing_master(self):
+        reply = response()
+        reply.content = b'<subsonic-response status="ok"><song path="_FLACS/Album Artist - Album/01 - Song.flac"/></subsonic-response>'
+        before_bytes, before = self.song.read_bytes(), self.song.stat()
+        with patch("requests.get", return_value=reply) as get, \
+             patch.object(music.lyrics_client, "lookup", return_value=LYRICS):
+            self.porter.enrich_matched_song("real")
+        self.assertEqual(self.song.with_suffix(".lrc").read_text(), LYRICS["syncedLyrics"])
+        self.assertEqual(self.song.read_bytes(), before_bytes)
+        for field in ("st_ino", "st_uid", "st_gid", "st_mode", "st_mtime_ns"):
+            self.assertEqual(getattr(self.song.stat(), field), getattr(before, field), field)
+        self.assertTrue(get.call_args.args[0].endswith("/getSong"))
+        self.assertTrue(self.porter._lyrics_changed)
+
+    def test_porter_synthetic_path_writes_nothing_and_explains_player_setting(self):
+        reply = response()
+        reply.content = b'<subsonic-response status="ok"><song path="Artist/Album/01 - Song.flac"/></subsonic-response>'
+        before = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with patch("requests.get", return_value=reply), patch("builtins.print") as log, \
+             patch.object(music.lyrics_client, "lookup") as lookup:
+            self.porter.enrich_matched_song("synthetic")
+        lookup.assert_not_called()
+        self.assertFalse(self.porter._lyrics_changed)
+        self.assertEqual({p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}, before)
+        self.assertIn(f"enable Report Real Path for player {self.porter.SUBSONIC_AUTH_PARAMS['c']}", log.call_args.args[0])
 
     def test_porter_disabled_or_escaping_paths_never_write(self):
         with patch.object(self.porter, "enrich_lyrics") as enrich, patch("requests.get") as get:

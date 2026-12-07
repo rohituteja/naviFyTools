@@ -38,12 +38,24 @@ def load_config(path=None):
     return config
 
 
+def music_folder(config):
+    value = config.get("navidrome", "music_folder", fallback="").strip()
+    folder = Path(value)
+    if not value or not folder.is_absolute() or not folder.is_dir() or folder.resolve() == Path("/"):
+        raise ValueError("Set navidrome.MUSIC_FOLDER to an existing absolute Navidrome music folder, not /.")
+    return folder.resolve()
+
+
 def music_root(config):
+    folder = music_folder(config)
     value = config.get("music_directory", "music_dir", fallback="").strip()
-    root = Path(value).expanduser()
+    root = Path(value)
     if not value or not root.is_absolute() or not root.is_dir():
         raise ValueError("Set music_directory.MUSIC_DIR to an existing absolute lossless library folder.")
-    return root.resolve()
+    root = root.resolve()
+    if root == Path("/") or not root.is_relative_to(folder):
+        raise ValueError("MUSIC_DIR must be inside navidrome.MUSIC_FOLDER, not /.")
+    return root
 
 
 def local_song_path(root, value):
@@ -52,7 +64,7 @@ def local_song_path(root, value):
     path = Path(value)
     path = (root / path).resolve()
     if not path.is_relative_to(root) or not path.is_file():
-        raise ValueError("Song path is outside MUSIC_DIR or is not accessible; no file changed.")
+        raise ValueError("Song path is outside MUSIC_FOLDER or is not accessible; no file changed.")
     return path
 
 
@@ -110,7 +122,7 @@ def run_audio(args, timeout=600):
     if result.returncode:
         # Do not expose command arguments or tool output containing local metadata.
         raise ValueError(f"{args[0]} could not read/process this audio file.")
-    return result.stdout
+    return result
 
 
 @dataclass
@@ -122,15 +134,13 @@ class Track:
     duration: float
     tags: dict
 
-    def relative_name(self, suffix, rockbox=False):
-        if rockbox:
-            return (component(f"{self.albumartist} - {self.album}"), component(self.title) + suffix)
+    def relative_name(self, suffix):
         track = re.match(r"^\d+", self.tags.get("track", self.tags.get("tracknumber", "")))
         disc = re.match(r"^\d+", self.tags.get("disc", self.tags.get("discnumber", "")))
         prefix = f"{int(track[0]):02d} - " if track else ""
         if disc and int(disc[0]) > 1:
             prefix = f"{int(disc[0])}-" + prefix
-        return (component(self.albumartist), component(self.album), component(prefix + self.title) + suffix)
+        return (component(f"{self.albumartist} - {self.album}"), component(prefix + self.title) + suffix)
 
 
 def inspect_audio(path, *, lossless=True, decode=False):
@@ -140,7 +150,7 @@ def inspect_audio(path, *, lossless=True, decode=False):
     data = json.loads(run_audio([
         "ffprobe", "-v", "error", *INPUT_OPTIONS,
         "-show_format", "-show_streams", "-of", "json", str(path),
-    ], timeout=30))
+    ], timeout=30).stdout)
     streams = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
     if len(streams) != 1:
         raise ValueError("Expected exactly one audio stream.")
@@ -168,10 +178,16 @@ def inspect_audio(path, *, lossless=True, decode=False):
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("Audio duration is missing or invalid.")
     if decode:
-        run_audio([
-            "ffmpeg", "-nostdin", "-v", "error", "-xerror", *INPUT_OPTIONS, "-i", str(path),
-            "-map", "0:a:0", "-f", "null", "-",
+        result = run_audio([
+            "ffmpeg", "-nostdin", "-v", "info", "-xerror", *INPUT_OPTIONS, "-i", str(path),
+            "-map", "0:a:0", "-af", "astats=measure_perchannel=none:measure_overall=Number_of_samples",
+            "-f", "null", "-",
         ])
+        samples = re.search(rb"Number of samples: (\d+)", result.stderr)
+        sample_rate = int(audio.get("sample_rate") or 0)
+        if (sample_rate <= 0 or samples is None
+                or int(samples[1]) < round(duration * sample_rate) - sample_rate // 1000):
+            raise ValueError("Audio decode is incomplete or its sample count is unavailable.")
     return Track(tags["title"], tags["artist"], tags["album"],
                  tags.get("album_artist") or tags.get("albumartist") or tags["artist"], duration, tags)
 
@@ -276,8 +292,8 @@ class LyricsClient:
 lyrics_client = LyricsClient()
 
 
-def enrich_lyrics(path, track=None, *, client=None, log=print):
-    """Fill missing lyrics only. Write sidecar first; tag edits use a private copy."""
+def enrich_lyrics(path, track=None, *, embed=False, client=None, log=print):
+    """Fill missing sidecars only, unless embedding on an import copy is requested."""
     path = Path(path)
     try:
         audio = mutagen.File(path)
@@ -295,13 +311,12 @@ def enrich_lyrics(path, track=None, *, client=None, log=print):
         text = synced or plain
         if not isinstance(text, str) or not text.strip():
             return False
-        # Prepare any embedded tag update away from the original, so a failed
-        # tag write cannot damage a master file used by Library Porter.
+        # Library Porter never rewrites the master; imports opt into embedding.
         with tempfile.TemporaryDirectory(prefix="navify-lyrics-") as work:
             sidecar = Path(work) / "lyrics"
             sidecar.write_text(text, encoding="utf-8")
             added = publish(sidecar, path.with_suffix(".lrc" if synced else ".txt"))
-            if added and isinstance(plain, str) and plain.strip():
+            if embed and added and isinstance(plain, str) and plain.strip():
                 fd, copy = tempfile.mkstemp(prefix=".navify-", suffix=".tmp", dir=path.parent)
                 os.close(fd)
                 try:
@@ -408,7 +423,7 @@ def import_track(source, root, *, lyrics=False, genres=True, log=print):
             except Exception:
                 log("Genres unavailable; continuing with original tags.")
         if lyrics:
-            enrich_lyrics(copy, track, log=log)
+            enrich_lyrics(copy, track, embed=True, log=log)
         # Artwork problems are nonfatal; the original embedded image is retained.
         cover = Path(work) / "cover.jpg"
         try:

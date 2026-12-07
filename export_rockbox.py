@@ -20,7 +20,7 @@ from music_processing import (
 def export_track(source, output):
     source, output = Path(source), Path(output).resolve()
     track = inspect_audio(source)
-    target = destination(output, track.relative_name(".opus", rockbox=True))
+    target = destination(output, track.relative_name(".opus"))
     if target.exists() or target.is_symlink():
         return "skipped"
     with tempfile.TemporaryDirectory(prefix="navify-opus-") as work:
@@ -60,15 +60,15 @@ def export_track(source, output):
                     write_cover(pic, cover, rockbox=True)
                     break
         audio.save()
-        # Prepare all companions before publishing the audio.
+        if not publish(encoded, target):
+            return "skipped"
+        # Publish companions only after the audio is safely in place.
         companions = [(source.with_suffix(s), target.with_suffix(s)) for s in (".lrc", ".txt")
                       if source.with_suffix(s).is_file()]
         for src, dst in companions:
             publish(src, destination(output, dst.relative_to(output).parts))
         if cover.exists():
             publish(cover, destination(output, (*target.relative_to(output).parts[:-1], "cover.jpg")))
-        if not publish(encoded, target):
-            return "skipped"
     return "exported"
 
 

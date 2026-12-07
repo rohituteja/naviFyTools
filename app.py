@@ -96,6 +96,7 @@ def masked_secrets():
     # Show new settings even when upgrading an existing secrets.txt.
     for section, fields in {
         "music_directory": {"music_dir": ""},
+        "navidrome": {"music_folder": ""},
         "lyrics": {"enabled": "false"},
         "rockbox": {"source_dir": "", "output_dir": ""},
     }.items():
@@ -573,6 +574,7 @@ def upload_music():
             counts = {"imported": 0, "skipped": 0, "failed": 0}
             log = lambda message: queue.put(" ".join(str(message).splitlines()))
             try:
+                log(f"Resolved MUSIC_DIR: {root}")
                 for source in sources:
                     try:
                         status = music_processing.import_track(source, root, lyrics=lyrics, log=log)

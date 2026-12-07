@@ -22,7 +22,7 @@ import re
 import unicodedata
 import difflib
 from tqdm import tqdm, trange
-from music_processing import enrich_lyrics, local_song_path, music_root, request_scan
+from music_processing import enrich_lyrics, local_song_path, music_folder, request_scan
 
 # Applied to every outbound HTTP request so a hung server/network doesn't
 # block the script indefinitely (and so bad credentials fail fast instead of
@@ -61,7 +61,7 @@ def enrich_matched_song(song_id):
         return
     _lyrics_seen.add(song_id)
     try:
-        root_dir = music_root(secrets)
+        root_dir = music_folder(secrets)
         response = requests.get(
             f"{SUBSONIC_BASE_URL}/getSong",
             params={**SUBSONIC_AUTH_PARAMS, "id": song_id}, timeout=HTTP_TIMEOUT,
@@ -71,14 +71,18 @@ def enrich_matched_song(song_id):
             return
         song = next((el for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "song"), None)
         if song is None or not song.get("path"):
-            print("Lyrics skipped: server supplied no local song path.")
+            print(f"Lyrics skipped: server supplied no local song path; enable Report Real Path for player {SUBSONIC_AUTH_PARAMS['c']}.")
             return
-        path = local_song_path(root_dir, song.get("path"))
+        try:
+            path = local_song_path(root_dir, song.get("path"))
+        except ValueError:
+            print(f"Lyrics skipped: song path is inaccessible/outside MUSIC_FOLDER; enable Report Real Path for player {SUBSONIC_AUTH_PARAMS['c']}.")
+            return
         if enrich_lyrics(path):
             _lyrics_changed = True
             print("Added missing lyrics to a matched local song.")
     except Exception:
-        print("Lyrics skipped: song path is inaccessible/outside MUSIC_DIR, or lyrics unavailable.")
+        print("Lyrics skipped: check MUSIC_FOLDER and local access, or lyrics unavailable.")
 
 # Set up Spotify API client
 def authenticate_spotify():
