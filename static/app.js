@@ -1053,6 +1053,181 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 });
 
+// Lossless upload tab
+(function () {
+    const form = document.getElementById('uploadForm');
+    if (!form) return;
+    const $ = id => document.getElementById(id);
+    const input = $('musicFiles'), dropzone = $('uploadDropzone'), button = $('uploadSubmit');
+    const selection = $('uploadSelection'), summary = $('uploadSelectionSummary'), fileList = $('uploadFileList');
+    const progressPanel = $('uploadProgressPanel'), stage = $('uploadStage');
+    const progress = $('uploadProgress'), bar = $('uploadProgressBar'), stats = $('uploadStats');
+    const resultPanel = $('uploadResultPanel'), results = $('uploadResults'), notes = $('uploadNotes');
+    const rawToggle = $('uploadRawLogToggle'), output = $('uploadOutput');
+    const REASONS = { skipped: 'already in the library' };
+
+    const formatBytes = bytes => {
+        const units = ['B', 'KB', 'MB', 'GB'];
+        let i = 0;
+        while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+        return `${bytes.toFixed(i ? 1 : 0)} ${units[i]}`;
+    };
+    const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+    function setStage(message, state = '') {
+        stage.className = 'stage-current' + (state ? ` stage-${state}` : '');
+        stage.innerHTML = `<span class="stage-dot"></span>${escapeHtml(message)}`;
+    }
+
+    function renderSelection() {
+        const files = Array.from(input.files);
+        selection.classList.toggle('d-none', !files.length);
+        dropzone.classList.remove('needs-files');
+        fileList.innerHTML = '';
+        files.forEach(file => {
+            const li = document.createElement('li');
+            li.innerHTML = `<span class="file-name">${escapeHtml(file.name)}</span>` +
+                `<span class="file-size">${formatBytes(file.size)}</span>`;
+            fileList.appendChild(li);
+        });
+        const total = files.reduce((sum, file) => sum + file.size, 0);
+        summary.textContent = `${plural(files.length, 'file')} selected · ${formatBytes(total)}`;
+    }
+
+    function addResult(status, name, reason) {
+        resultPanel.classList.remove('d-none');
+        const li = document.createElement('li');
+        const detail = reason || REASONS[status];
+        li.innerHTML = `<span class="status-badge status-${status}">${status}</span>` +
+            `<span><span class="file-name">${escapeHtml(name)}</span>` +
+            (detail ? ` <span class="file-reason">${escapeHtml(detail)}</span>` : '') + '</span>';
+        results.appendChild(li);
+    }
+
+    function addNote(message) {
+        resultPanel.classList.remove('d-none');
+        notes.classList.remove('d-none');
+        const div = document.createElement('div');
+        div.textContent = message;
+        notes.appendChild(div);
+    }
+
+    function log(line) {
+        output.textContent += line + '\n';
+        output.scrollTop = output.scrollHeight;
+    }
+
+    function fail(message) {
+        progress.classList.add('d-none');
+        setStage(message, 'error');
+        log(message);
+        button.disabled = false;
+    }
+
+    input.addEventListener('change', renderSelection);
+    $('uploadClear').addEventListener('click', event => {
+        event.preventDefault();
+        input.value = '';
+        renderSelection();
+    });
+    ['dragenter', 'dragover'].forEach(name => dropzone.addEventListener(name, event => {
+        event.preventDefault();
+        dropzone.classList.add('dragover');
+    }));
+    ['dragleave', 'drop'].forEach(name => dropzone.addEventListener(name, event => {
+        event.preventDefault();
+        dropzone.classList.remove('dragover');
+    }));
+    dropzone.addEventListener('drop', event => {
+        if (event.dataTransfer?.files?.length) {
+            input.files = event.dataTransfer.files;
+            renderSelection();
+        }
+    });
+    rawToggle.addEventListener('click', event => {
+        event.preventDefault();
+        const hidden = output.classList.toggle('d-none');
+        rawToggle.innerHTML = hidden ? 'show raw log &#9656;' : 'hide raw log &#9662;';
+    });
+
+    function listen(taskId, total) {
+        let processed = 0;
+        setStage(`validating and importing · 0 of ${total}`);
+        const stream = new EventSource(`/stream/${encodeURIComponent(taskId)}`);
+        stream.onmessage = event => {
+            const line = event.data;
+            if (line.startsWith('IMPORT_JSON:')) {
+                stream.close();
+                button.disabled = false;
+                input.value = '';
+                renderSelection();
+                let counts = null;
+                try { counts = JSON.parse(line.slice('IMPORT_JSON:'.length)); } catch { /* shown below */ }
+                if (!counts) return setStage('finished, but the summary could not be read. see the raw log.', 'error');
+                stats.innerHTML = ['imported', 'skipped', 'failed']
+                    .map(key => `<span class="stat-chip stat-${key}">${counts[key]} ${key}</span>`).join('');
+                stats.classList.remove('d-none');
+                setStage(counts.failed ? 'import finished with errors' : 'import finished',
+                    counts.failed ? 'error' : 'complete');
+                return;
+            }
+            log(line);
+            const match = line.match(/^(imported|skipped|failed): (\S+)(?: \((.*)\))?$/);
+            if (match) {
+                processed += 1;
+                addResult(match[1], match[2].replace(/^\d{4}-/, ''), match[3]);
+                setStage(`validating and importing · ${processed} of ${total}`);
+            } else if (/^(Navidrome scan|Warning|Retained|Import interrupted|Imported, but)/.test(line)) {
+                addNote(line);
+            }
+        };
+        stream.onerror = () => {
+            stream.close();
+            button.disabled = false;
+            setStage('connection lost. the server may still be importing; check the server before retrying.', 'error');
+        };
+    }
+
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (button.disabled) return;
+        const files = Array.from(input.files);
+        if (!files.length) {
+            dropzone.classList.add('needs-files');
+            return;
+        }
+        button.disabled = true;
+        output.textContent = '';
+        results.innerHTML = '';
+        notes.innerHTML = '';
+        notes.classList.add('d-none');
+        resultPanel.classList.add('d-none');
+        stats.classList.add('d-none');
+        progressPanel.classList.remove('d-none');
+        progress.classList.remove('d-none');
+        bar.style.width = '0%';
+        setStage(`uploading ${plural(files.length, 'file')}`);
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/upload_music');
+        xhr.responseType = 'json';
+        xhr.upload.onprogress = e => {
+            if (!e.lengthComputable) return;
+            const percent = Math.round((e.loaded / e.total) * 100);
+            bar.style.width = `${percent}%`;
+            setStage(`uploading ${plural(files.length, 'file')} · ${percent}%`);
+        };
+        xhr.onerror = () => fail('upload failed. check the connection and try again.');
+        xhr.onload = () => {
+            const data = xhr.response || {};
+            if (xhr.status !== 202) return fail(data.message || `upload failed (HTTP ${xhr.status}).`);
+            progress.classList.add('d-none');
+            listen(data.task_id, files.length);
+        };
+        xhr.send(new FormData(form));
+    });
+})();
+
 if ('serviceWorker' in navigator && window.location.protocol === 'https:') {
   window.addEventListener('load', function() {
     navigator.serviceWorker.register('/static/service-worker.js').then(function(registration) {
@@ -1062,4 +1237,4 @@ if ('serviceWorker' in navigator && window.location.protocol === 'https:') {
       console.warn('ServiceWorker registration failed: ', err);
     });
   });
-} 
+}

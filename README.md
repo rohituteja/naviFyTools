@@ -10,6 +10,9 @@ A set of utilities for syncing playlists between Subsonic/Navidrome and Spotify 
     - **Context Awareness**: Adds smarter focus via context playlists and albums from your library.
 - **portLibrary.py**: Syncs starred/liked songs and playlists between Spotify and Subsonic/Navidrome (both directions).
 - **portGenres.py**: Updates local music file genres using MusicBrainz tags.
+- **Lossless uploads**: Stage, validate, and add tagged audio to the home-server library without re-encoding or replacing existing files.
+- **Lyrics**: Optional shared LRCLIB enrichment for uploads and existing Library Porter matches.
+- **export_rockbox.py**: Separate manual Opus VBR128 export for the Windows/Rockbox library.
 - **Web App**: Modern web interface with configuration management, Spotify login, model picker, and real-time output.
 
 **Note on Open WebUI**: This project fully supports Open WebUI! You can use it as a robust proxy for Ollama by selecting "ollama" mode and pointing the URL to your Open WebUI instance. This allows you to leverage Open WebUI's features like custom context lengths and model management while using naviDJ. Open WebUI 0.9.x requires a `chat_id` on external chat API calls; naviDJ sends this automatically.
@@ -49,13 +52,31 @@ A simple web interface is now available for managing your naviFy tools!
 1. **Clone this repo**
 2. **Install dependencies**
    - Python 3.10+
-   - `pip install -r requirements.txt`
+   - Use a virtual environment: `python3 -m venv .venv`, then
+     `source .venv/bin/activate` and `python -m pip install -r requirements.txt`.
+     Do not run `pip install -r requirements.txt` against a PEP 668 system Python
+     or bypass its externally-managed protection.
+   - For uploads, lyrics enrichment, and Rockbox export: install **FFmpeg and ffprobe**
+     on PATH. The export needs an FFmpeg build with the **libopus** encoder.
+     The foobar2000 GUI/encoder bundle alone is not sufficient.
 3. **Create a `secrets.txt` file in the repo root:**
 
 ```ini
 [music_directory]
-# Optional: Path to your music directory
-MUSIC_DIR = <path to your music directory here>
+# Existing absolute master lossless folder, inside MUSIC_FOLDER.
+MUSIC_DIR = /srv/music/_FLACS
+
+[navidrome]
+# Same tree as Navidrome's MusicFolder, absolute, existing, and never /.
+MUSIC_FOLDER = /srv/music
+
+[lyrics]
+ENABLED = false
+
+[rockbox]
+# Used only on the machine running the manual export.
+SOURCE_DIR =
+OUTPUT_DIR =
 
 [llm]
 MODE = provider
@@ -76,6 +97,7 @@ API_KEY = local
 
 [subsonic]
 BASE_URL = <your-subsonic-url>
+# Admin user required for startScan after imports/lyrics additions.
 USER = <your-username>
 PASSWORD = <your-password>
 API_VERSION = 1.16.1
@@ -205,6 +227,121 @@ Update local music tags:
 python portGenres.py /path/to/your/music --dry-run
 ```
 - Uses MusicBrainz to update `GENRE` tags. Richer genres help `naviDJ` filter more effectively.
+- Pass an explicit folder when running this standalone script. Uploads call its
+  MusicBrainz helpers on staged files only, not the existing library.
+
+### Home-server lossless uploads
+
+1. In web configuration, set `navidrome.music_folder` to Navidrome's **existing
+   absolute MusicFolder** and `music_directory.music_dir` to the **existing absolute
+   master lossless folder inside it**, then save. Neither may be `/`. For example,
+   use `/srv/music` and `/srv/music/_FLACS`. No fallback to the repository or its
+   parent. Each upload batch logs the resolved `MUSIC_DIR`.
+2. The naviFyTools process needs write access to that folder. Navidrome must scan the
+   same tree. In containers, mount it into both applications.
+3. Open **upload music**, select tagged lossless files, and upload. Supported:
+   FLAC, ALAC/M4A, PCM WAV/AIFF, APE, lossless WavPack, and TTA. Title, artist,
+   and album are required; album artist falls back to artist. Lossy M4A and
+   hybrid/lossy WavPack are rejected. There are no archive uploads or automatic downloads.
+4. Files are staged in this repository's ignored `uploads/batch-*` directories,
+   outside the music tree. Audio is fully decoded for validation, then copied,
+   **never re-encoded**. Imported files use
+   `Album Artist - Album/NN - Title.ext` (disc 2+ gets a disc prefix; missing track
+   numbers omit the prefix). Filenames are sanitized for Windows too.
+5. Attached artwork stays unchanged. An optional full-resolution `cover.jpg`
+   is extracted without Rockbox resizing. Existing audio, covers, and sidecars
+   are not overwritten. Different titles that sanitize to the same destination
+   are reported as skipped, not renamed or silently replaced.
+6. Genres are always set from MusicBrainz, the same way `portGenres.py` does:
+   MusicBrainz tags (all of them, including moods/eras) replace the file's genre
+   tag, and existing genres are kept only when MusicBrainz has no tags. Lookup
+   failures are nonfatal; the file imports with its original genres.
+7. The result reports imported/skipped/failed files and requests a Navidrome scan.
+   Wait for indexing, then run Library Porter again to match newly available music.
+   Scan failure is a warning; imported audio remains in the library.
+   The configured Subsonic user must be a Navidrome **admin** for `startScan`.
+
+Maximum **2 GiB per request**, one active upload/import per Flask process. Reverse
+proxies may need larger upload limits and timeouts, and SSE buffering disabled.
+Use the existing single-process app; this is not a distributed job runner.
+Allow disk space for staging, a processing copy, and a destination copy. FFmpeg,
+lyrics, and import processing use temporary directories, normally `/tmp`; reserve
+several GiB there for a 2 GiB upload (including processing/tagging copies), not
+just on the music filesystem. If needed, set `TMPDIR` to a spacious directory
+outside the scanned tree before starting the process.
+Atomic no-overwrite publication needs hard-link support **within the destination
+filesystem** (usual local Linux/macOS/NTFS filesystems). Unsupported/read-only
+destinations fail safely; no overwrite fallback is used.
+
+Successfully imported upload originals are removed from staging. **Skipped and
+failed originals stay there**, with the recovery directory shown in the output.
+If the server stops mid-import, inspect `uploads/batch-*` before retrying or
+removing anything; there is no automatic resume or retention cleanup. Browser
+disconnects do not cancel server-side work. Existing library files are never deleted.
+
+**Keep this app private or behind authenticated access.** It does not provide
+application login, and uploads/settings can write files. Cross-site upload
+checks are not a substitute for authentication.
+
+**Never run the web app from `MUSIC/naviFyTools` or any other directory inside
+Navidrome's scanned music tree.** Keep the repository, upload staging, and
+temporary files outside that tree. Verify the Navidrome service account can read
+an imported file before enabling routine uploads; these instructions do not
+change service configuration or permissions automatically.
+
+### Shared lyrics
+
+Set `lyrics.enabled = true` in configuration to opt in. Requests send the track's
+title, artist, album, and measured duration to [LRCLIB](https://lrclib.net/docs),
+not the audio. No API key is needed. Requests are sequential and throttled;
+429/503 responses honor `Retry-After`. No fuzzy lyrics search is used.
+
+- Preserve existing embedded lyrics or same-basename `.lrc`/`.txt` lyrics.
+- Save synced lyrics as `.lrc`; plain-only lyrics use `.txt`. Uploads also embed
+  plain text on their private processing copy where supported, without re-encoding.
+  Library Porter writes **sidecars only** and never rewrites the master audio.
+- Missing/instrumental lyrics, API errors, and unwritable tags are nonfatal.
+- Spotify-to-local likes and playlist imports enrich each matched song once per
+  run. The server's `getSong` path must map exactly inside the configured
+  `MUSIC_FOLDER`, not relative to `MUSIC_DIR`; inaccessible, missing, or escaping paths are skipped. No
+  filename guessing or server-to-local path-prefix replacement is attempted.
+- In Navidrome's **Players** UI, enable **Report Real Path** for the player named
+  by `[subsonic] CLIENT` only. Do not enable global `Subsonic.DefaultReportRealPath`.
+  Before enabling routine lyrics enrichment, verify one `getSong` returns a real
+  path such as `_FLACS/Album Artist - Album/01 - Song.flac`, relative to MusicFolder.
+  Synthetic paths cannot locate the file; Porter logs the player-setting hint.
+- Library Porter requests one scan after adding lyrics. Navidrome/client lyrics
+  display depends on their version and `LyricsPriority` configuration.
+
+### Separate Windows/Rockbox export
+
+Run this manually on Invincible, **not as part of the home-server import**.
+The source can be an accessible local copy or share of the lossless library.
+Source and output must be absolute, separate, non-overlapping folders.
+
+```powershell
+python export_rockbox.py --source "D:\Music\Lossless" --output "D:\Stuff\Audio\_OPUSLIBRARY"
+```
+
+Or save `rockbox.source_dir` and `rockbox.output_dir` in the configuration on
+**Invincible**, then run `python export_rockbox.py`. Optional `--config` selects
+another config file. The default is `secrets.txt` beside the script.
+
+- Opus **VBR 128 kbps**, with tags and attached pictures transferred.
+- Preset naming: `Album Artist - Album/NN - Title.opus`, matching imports (same
+  disc-prefix and missing-track rules). If migrating from the old `Title.opus`
+  layout, clear the **export-only OUTPUT_DIR** and re-export once to avoid
+  duplicates. Never clear the lossless source or master library.
+- Rockbox `cover.jpg`: **200×200 RGB baseline/non-progressive JPEG**. This affects
+  only export sidecars, never master artwork. Original attached art is transferred.
+  Existing folder art is used if no embedded picture is available.
+- Copy same-basename `.lrc`/`.txt` lyrics alongside the export. Rockbox lyrics
+  display depends on the plugin/client; embedded lyrics transfer where supported.
+- Skip existing destination audio and companions; never modify/delete source
+  files. Per-file failures are reported; any failure gives a nonzero exit code.
+
+No automatic server-to-Windows transfer, iPod sync, destructive mirroring, or
+built-in scheduler is added. Existing cron workflows remain unchanged.
 
 ---
 
@@ -226,6 +363,11 @@ Run isolated checks without writing to music services:
 ```bash
 python test_naviDJ.py
 node --test test_app.js
+python -m unittest -v test_music_processing
 ```
+
+The music tests generate their own lossless audio and artwork, run FFmpeg/Opus
+and Flask entry points, and mock lyrics/Spotify/Navidrome calls. They do not
+modify real music or playlists. Install FFmpeg/ffprobe to run the audio cases.
 
 Node.js 18+ is only needed for the dependency-free frontend checks, not to run the app.
