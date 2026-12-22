@@ -39,49 +39,18 @@ function toggleApiConfig() {
     // section list below — there is no per-provider panel to toggle any more.
 }
 
-// Function to fetch and populate models
-async function fetchModels(apiType) {
+// Generation model is a config-file pin, not a browser-selectable setting.
+function fetchModels() {
     const modelSelect = document.getElementById('llmModelSelect');
-    modelSelect.disabled = true; // Don't submit loading/error placeholders.
-    modelSelect.innerHTML = '<option value="">Loading models...</option>';
-    
-    try {
-        const response = await fetch(`/get_models/${apiType}`);
-        const result = await response.json();
-        
-        if (result.error) {
-            modelSelect.innerHTML = `<option value="">Error: ${escapeHtml(result.error)}</option>`;
-            return;
-        }
-        
-        if (Array.isArray(result) && result.length > 0) {
-            modelSelect.innerHTML = '<option value="">Select a model...</option>';
-            result.forEach(model => {
-                const option = document.createElement('option');
-                option.value = model;
-                option.textContent = model;
-                if (model === currentLlmModel) {
-                    option.selected = true;
-                }
-                modelSelect.appendChild(option);
-            });
-            
-            // Keep the exact saved model even if discovery no longer lists it.
-            if (currentLlmModel && !modelSelect.value) {
-                const option = document.createElement('option');
-                option.value = currentLlmModel;
-                option.textContent = currentLlmModel;
-                option.selected = true;
-                modelSelect.appendChild(option);
-            }
-            modelSelect.disabled = false;
-        } else {
-            modelSelect.innerHTML = '<option value="">No models available</option>';
-        }
-    } catch (error) {
-        modelSelect.innerHTML = '<option value="">Error loading models</option>';
-        console.error('Error fetching models:', error);
-    }
+    if (!modelSelect) return;
+    modelSelect.disabled = true;
+    const model = currentLlmModel || 'pinned in secrets.txt';
+    modelSelect.innerHTML = '';
+    const option = document.createElement('option');
+    option.value = model;
+    option.textContent = model;
+    option.selected = true;
+    modelSelect.appendChild(option);
 }
 
 // Function to fetch and populate embedding models
@@ -857,9 +826,30 @@ document.querySelector('a[href="#libraryTab"]')?.addEventListener('click', funct
 });
 
 // --------------------------------------------------
-// history tab: last 10 naviDJ runs from the server, each expandable with
-// tracklist, decision log, and a feedback box.
+// history tab: naviDJ runs from every caller, each expandable with
+// tracklist, decision log, and a web-only feedback box.
 // --------------------------------------------------
+
+const HISTORY_SOURCE_LABELS = { web: 'web/manual', cli: 'cli', cron: 'cron', auto: 'auto' };
+
+function historySourceLabel(entry) {
+    const source = entry.source || 'web';
+    return HISTORY_SOURCE_LABELS[source] || source;
+}
+
+function historyLatestHtml(entries) {
+    const groups = [
+        ['manual', entry => ['web', 'cli'].includes(entry.source || 'web')],
+        ['cron', entry => entry.source === 'cron'],
+        ['auto', entry => entry.source === 'auto'],
+    ];
+    return groups.map(([label, matches]) => {
+        const entry = entries.find(matches);
+        if (!entry) return '';
+        const prompt = (entry.prompt || '').slice(0, 100);
+        return `<div class="history-meta history-latest"><b>latest ${label}:</b> [${escapeHtml(historySourceLabel(entry))}] ${escapeHtml(entry.playlist_name || 'playlist')} · ${escapeHtml(new Date(entry.timestamp).toLocaleString())} · ${escapeHtml(entry.llm_model || '')} · ${escapeHtml(prompt)}</div>`;
+    }).join('');
+}
 
 function renderHistoryTracklist(tracks) {
     return (tracks || []).map(t => {
@@ -876,6 +866,7 @@ function renderHistoryEntry(entry) {
 
     const failed = entry.success === false
         ? ' <span class="log-error">failed</span>' : '';
+    const source = historySourceLabel(entry);
     const prompt = entry.prompt || '';
     const promptHtml = prompt.length <= 140
         ? `<div>${escapeHtml(prompt)}</div>`
@@ -884,7 +875,7 @@ function renderHistoryEntry(entry) {
 
     panel.innerHTML = `
         <h6>${escapeHtml(entry.playlist_name || 'playlist')} — ${escapeHtml(entry.track_count)} tracks${failed}</h6>
-        <div class="history-meta">${escapeHtml(new Date(entry.timestamp).toLocaleString())} · ${escapeHtml(entry.llm_mode || '')} / ${escapeHtml(entry.llm_model || '')}</div>
+        <div class="history-meta"><span class="badge text-bg-secondary">${escapeHtml(source)}</span> · ${escapeHtml(new Date(entry.timestamp).toLocaleString())} · ${escapeHtml(entry.llm_mode || '')} / ${escapeHtml(entry.llm_model || '')}</div>
         <div><span class="form-label">prompt</span>${promptHtml}</div>
         <details><summary>tracklist (${escapeHtml(entry.track_count)})</summary>
             <ol class="track-list">${renderHistoryTracklist(entry.tracks)}</ol>
@@ -954,6 +945,7 @@ async function loadPlaylistHistory() {
             container.innerHTML = '<div class="history-meta">no playlist runs yet — generate a mix and it will show up here.</div>';
             return;
         }
+        container.innerHTML = historyLatestHtml(entries);
         entries.forEach(entry => container.appendChild(renderHistoryEntry(entry)));
     } catch (err) {
         container.innerHTML = `<div class="log-error">${escapeHtml('error loading history: ' + err)}</div>`;

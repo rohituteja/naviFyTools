@@ -7,6 +7,8 @@ pipenv/
 *.pkl
 .mb_cache.json
 playlist_history.json
+playlist_history.json.lock
+.playlist-history-*
 .DS_Store
 .env
 venv/

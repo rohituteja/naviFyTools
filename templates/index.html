@@ -41,7 +41,7 @@
                             <div class="row">
                                 <div class="col-md-4 mb-3">
                                     <label class="form-label">LLM Mode</label>
-                                    <select class="form-control" id="llmModeSelect" name="llm.provider">
+                                    <select class="form-control" id="llmModeSelect" name="llm.provider" disabled>
                                         {% for p in providers %}
                                         <option value="{{ p.id }}" {% if config.get('llm','provider',fallback='')==p.id %}selected{% endif %}>{{ p.label }}{% if p.role == 'embedding' %} (embedding){% endif %}</option>
                                         {% endfor %}
@@ -63,21 +63,22 @@
                                         usage.</small>
                                 </div>
                             </div>
+                            <small class="form-text text-muted d-block mb-3">naviDJ generation is pinned in <code>secrets.txt</code>. Edit <code>[llm]</code> there to change provider, model, thinking, batch, or token limits; embedding model stays editable here.</small>
                             <div class="row">
                                 <div class="col-md-12 mb-3">
                                     <label class="form-label">Batch Size (Songs per Chunk)</label>
-                                    <input type="number" class="form-control" name="llm.chunk_size"
-                                        value="{{ config.get('llm', 'chunk_size', fallback='500') }}" data-section="llm"
-                                        data-key="chunk_size" placeholder="500" min="10" max="1000">
+                                    <input type="number" class="form-control" name="llm.chunk_size" disabled
+                                        value="{{ config.get('llm', 'chunk_size', fallback='200') }}" data-section="llm"
+                                        data-key="chunk_size" placeholder="200" min="10" max="1000">
                                     <small class="form-text text-muted">Number of songs to process at once during
                                         playlist generation. Lower values reduce token usage but may be slower. Default:
-                                        500</small>
+                                        200</small>
                                 </div>
                             </div>
                             <div class="row mt-2">
                                 <div class="col-md-12">
                                     <div class="form-check form-switch d-flex align-items-center">
-                                        <input class="form-check-input" type="checkbox" role="switch" id="thinkingToggle"
+                                        <input class="form-check-input" type="checkbox" role="switch" id="thinkingToggle" disabled
                                             name="llm.thinking_enabled" value="on" data-section="llm"
                                             data-key="thinking_enabled">
                                         <label class="form-check-label ms-3 mb-0" for="thinkingToggle">Enable Thinking</label>
@@ -149,6 +150,8 @@
                         </div>
 
                         <!-- Other Configuration Sections -->
+                        {% set pinned_provider = config.get('llm', 'provider', fallback='stinkyserver') %}
+                        {% set pinned_mode = config.get('llm', 'mode', fallback='provider') %}
                         {% for section in config.sections() %}
                         {% if section not in ['llm', 'openai', 'ollama', 'custom', 'music_directory', 'lyrics', 'rockbox'] %}
                         <div class="config-section mb-2">
@@ -163,7 +166,8 @@
                                     placeholder="{% if secret_flags[full_key] %}•••••••• (leave blank to keep current value){% else %}not set{% endif %}">
                                 {% else %}
                                 <input type="text" class="form-control" name="{{ full_key }}"
-                                    value="{{ value }}" data-section="{{ section }}" data-key="{{ key }}">
+                                    value="{{ value }}" data-section="{{ section }}" data-key="{{ key }}"
+                                    {% if pinned_mode == 'provider' and section == pinned_provider and key == 'base' %}disabled{% endif %}>
                                 {% endif %}
                             </div>
                             {% endfor %}

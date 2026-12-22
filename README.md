@@ -3,7 +3,7 @@
 A set of utilities for syncing playlists between Subsonic/Navidrome and Spotify and an AI powered DJ script to use with your music server to generate playlists as you please.
 
 ## Features
-- **naviDJ.py**: AI-powered playlist generator for Subsonic/Navidrome using OpenAI, Ollama, or a Custom OpenAI-compatible API.
+- **naviDJ.py**: AI-powered playlist generator for Subsonic/Navidrome. Generation uses the provider/model pinned in `[llm]`; default is local Qwen4 through the stinkyserver router.
     - **Semantic Optimization**: Uses embedding-based similarity search to pre-filter your library, reducing token usage by 80-90% and speeding up generation.
     - **Chunked Generation**: Processes large song lists in configurable batches to handle context window limits and improve accuracy.
     - **Stratified Pool Selection**: Songs are tiered by metadata score (high/medium/low) and sampled proportionally for balanced playlists.
@@ -13,11 +13,11 @@ A set of utilities for syncing playlists between Subsonic/Navidrome and Spotify 
 - **Lossless uploads**: Stage, validate, and add tagged audio to the home-server library without re-encoding or replacing existing files.
 - **Lyrics**: Optional shared LRCLIB enrichment for uploads and existing Library Porter matches.
 - **export_rockbox.py**: Separate manual Opus VBR128 export for the Windows/Rockbox library.
-- **Web App**: Modern web interface with configuration management, Spotify login, model picker, and real-time output.
+- **Web App**: Modern web interface with configuration management, Spotify login, run history, web-only feedback, and real-time output.
 
 **Note on Open WebUI**: This project fully supports Open WebUI! You can use it as a robust proxy for Ollama by selecting "ollama" mode and pointing the URL to your Open WebUI instance. This allows you to leverage Open WebUI's features like custom context lengths and model management while using naviDJ. Open WebUI 0.9.x requires a `chat_id` on external chat API calls; naviDJ sends this automatically.
 
-**Note on thinking mode**: For local models that support it (e.g., Qwen3.6, DeepSeek), the settings UI includes a thinking toggle that controls whether the model's reasoning traces are enabled via the API. This is separate from the JSON playlist output.
+**Generation pin**: Browser/API run overrides cannot change provider or model. Edit `[llm]` in `secrets.txt` to retune; embedding settings remain editable in the UI. `THINKING_ENABLED = off` is sent as top-level `chat_template_kwargs.enable_thinking=false`.
 
 ## Web App (Flask UI)
 
@@ -32,6 +32,8 @@ A simple web interface is now available for managing your naviFy tools!
   - Edit your `secrets.txt` configuration from the web UI
   - Run the AI DJ (naviDJ.py) and Library Porter (portLibrary.py) from your browser
   - View real-time output from scripts in the browser
+  - History keeps every run in `playlist_history.json`, with web/manual, CLI, Daily Mix cron, and auto source tags; feedback is saved only through this web UI
+  - For a manual Daily Mix CLI run, pass `--run_source cli` to avoid cron label inference
 
 **Features:**
 - **Spotify OAuth Integration**: Built-in Spotify authentication with token caching and refresh.
@@ -201,7 +203,7 @@ Embeddings are cached locally (e.g., `embeddings_cache_nomic-embed-text.pkl`) to
 #### naviDJ.py
 Generate a playlist using AI:
 ```bash
-python naviDJ.py --playlist_name "My Playlist" --prompt "energetic summer road trip" --min_songs 40 --chunk_size 500
+python naviDJ.py --playlist_name "My Playlist" --prompt "energetic summer road trip" --min_songs 40
 ```
 **Warning:** Generating a DJ playlist replaces the contents of an existing
 server playlist with the same name. Use a new name to preserve an existing mix.
@@ -210,9 +212,9 @@ server playlist with the same name. Use a new name to preserve an existing mix.
   - `--playlist_name`: Name of the playlist (default: naviDJ).
   - `--prompt`: The vibe description (required if not interactive).
   - `--min_songs`: Target number of songs (default: 35).
-  - `--chunk_size`: Songs per batch (default: 500). Overrides `secrets.txt`.
-  - `--llm_mode`: Backend to use (`provider`, `openai`, `ollama`, or `custom`). In provider mode, uses the section named by `[llm] PROVIDER`.
-  - `--llm_model`: Specific model to use.
+  - `--chunk_size`: Songs per batch (default from `[llm] CHUNK_SIZE`, fallback 200).
+  - `--llm_mode` / `--llm_model`: Optional compatibility arguments; values must match `[llm]`, otherwise run is rejected.
+  - `--run_source`: History tag `cli`, `cron`, or `auto` (web app passes `web`). Daily Mix CLI runs default to `cron`.
 
 #### portLibrary.py
 Sync playlists and likes:
@@ -362,6 +364,7 @@ Run isolated checks without writing to music services:
 
 ```bash
 python test_naviDJ.py
+python -m unittest -v test_run_history
 node --test test_app.js
 python -m unittest -v test_music_processing
 ```

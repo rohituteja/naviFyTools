@@ -73,17 +73,21 @@ function settingsPage(models) {
     };
 }
 
-test('provider settings restore and save the exact configured models', async () => {
+test('embedding settings save while generation model stays pinned', async () => {
     const page = settingsPage(url => url.includes('embedding') ? ['saved-embed'] : ['saved-chat']);
     await page.initialize();
+    assert.equal(page.elements.llmModelSelect.value, 'saved-chat');
+    assert.equal(page.elements.llmModelSelect.disabled, true);
     assert.equal(page.elements.embeddingModelSelect.value, 'saved-embed');
-    assert.deepEqual(await page.save(), { llm: { model: 'saved-chat', embedding_model: 'saved-embed' } });
+    assert.deepEqual(await page.save(), { llm: { embedding_model: 'saved-embed' } });
 });
 
-test('saved models missing from discovery remain selectable without fuzzy replacement', async () => {
+test('generation pin remains visible without model discovery', async () => {
     const page = settingsPage(() => ['saved-chat-new', 'saved-embed-new']);
     await page.initialize();
-    assert.deepEqual(await page.save(), { llm: { model: 'saved-chat', embedding_model: 'saved-embed' } });
+    assert.equal(page.elements.llmModelSelect.value, 'saved-chat');
+    assert.equal(page.elements.llmModelSelect.disabled, true);
+    assert.deepEqual(await page.save(), { llm: { embedding_model: 'saved-embed' } });
 });
 
 test('failed or empty discovery omits model fields from settings submissions', async () => {
@@ -110,4 +114,19 @@ test('loading model fields are not submitted', async () => {
     // No timers or open handles are created by the intentionally pending promises.
     void chat;
     void embed;
+});
+
+test('history latest strip labels manual, cron, and auto runs', () => {
+    const page = settingsPage(() => []);
+    const entries = [
+        { source: 'web', playlist_name: 'Manual', timestamp: '2026-12-22T00:00:00Z', llm_model: 'qwen', prompt: 'manual prompt' },
+        { source: 'cron', playlist_name: 'Daily Mix', timestamp: '2026-12-22T01:00:00Z', llm_model: 'qwen', prompt: 'cron prompt' },
+        { source: 'auto', playlist_name: 'Auto', timestamp: '2026-12-22T02:00:00Z', llm_model: 'qwen', prompt: 'auto prompt' },
+    ];
+    const html = vm.runInContext(`historyLatestHtml(${JSON.stringify(entries)})`, page.context);
+    assert.match(html, /latest manual/);
+    assert.match(html, /latest cron/);
+    assert.match(html, /latest auto/);
+    assert.match(html, /web\/manual/);
+    assert.match(html, /Daily Mix/);
 });

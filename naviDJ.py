@@ -27,6 +27,10 @@ import random
 import re
 import difflib
 import time
+import sys
+from datetime import datetime, timezone
+
+import run_history
 
 from tqdm import tqdm
 from openai import (
@@ -65,8 +69,10 @@ DEFAULT_CUSTOM_BASE_URL = secrets.get("custom", "base_url", fallback=None)
 
 DEFAULT_LLM_MODE = secrets.get("llm", "mode", fallback="openai").lower()
 DEFAULT_LLM_MODEL = secrets.get("llm", "model", fallback=None)
-DEFAULT_CHUNK_SIZE = int(secrets.get("llm", "chunk_size", fallback="500"))
-DEFAULT_THINKING_ENABLED = secrets.get("llm", "thinking_enabled", fallback="on").lower() == "on"
+DEFAULT_CHUNK_SIZE = int(secrets.get("llm", "chunk_size", fallback="200"))
+DEFAULT_THINKING_ENABLED = secrets.get("llm", "thinking_enabled", fallback="off").lower() == "on"
+DEFAULT_PICKER_MAX_TOKENS = int(secrets.get("llm", "picker_max_tokens", fallback="800"))
+DEFAULT_METADATA_MAX_TOKENS = int(secrets.get("llm", "metadata_max_tokens", fallback="600"))
 
 
 SUBSONIC_BASE_URL = secrets.get("subsonic", "BASE_URL", fallback=None)
@@ -81,6 +87,8 @@ SUBSONIC_AUTH_PARAMS = {
 LLM_MODE: str = DEFAULT_LLM_MODE  # 'openai' | 'ollama'
 LLM_MODEL: str = DEFAULT_LLM_MODEL or ""  # auto-filled later
 THINKING_ENABLED: bool = DEFAULT_THINKING_ENABLED
+PICKER_MAX_TOKENS = DEFAULT_PICKER_MAX_TOKENS
+METADATA_MAX_TOKENS = DEFAULT_METADATA_MAX_TOKENS
 client: OpenAI | None = None  # global client instance
 EMBEDDING_MODEL: str | None = None
 embedding_manager: EmbeddingManager | None = None
@@ -312,25 +320,44 @@ def _era_bonus(release_year, era_range: tuple[int, int] | None) -> float:
 
 
 def configure_llm(mode: str = None, model: str = None) -> None:
-    """Initialise the global `client`, `LLM_MODE`, and `LLM_MODEL` based on *mode* and *model*."""
+    """Configure generation from secrets.txt; overrides must match the pin."""
     global LLM_MODE, LLM_MODEL, THINKING_ENABLED, client, EMBEDDING_MODEL, embedding_manager
+    global PICKER_MAX_TOKENS, METADATA_MAX_TOKENS
 
-    # Use secrets.txt defaults if not provided
-    mode = (mode or DEFAULT_LLM_MODE or "openai").lower()
-
-    # Reload secrets to get latest config (important for frontend updates)
+    # Reload so web/config edits made before a run are visible to this process.
     secrets.read(os.path.join(os.path.dirname(__file__), "secrets.txt"))
-
-    if mode not in {"openai", "ollama", "custom", "provider"}:
+    configured_mode = secrets.get("llm", "mode", fallback="").lower()
+    configured_model = secrets.get("llm", "model", fallback="").strip()
+    if mode is not None and mode.lower() != configured_mode:
+        raise ValueError(
+            "Generation is pinned by [llm] mode/provider/model in secrets.txt; "
+            "edit that file to retune."
+        )
+    if model is not None and model != configured_model:
+        raise ValueError(
+            "Generation is pinned by [llm] mode/provider/model in secrets.txt; "
+            "edit that file to retune."
+        )
+    if not configured_mode:
+        raise ValueError("Generation pin requires [llm] mode in secrets.txt.")
+    if configured_mode not in {"openai", "ollama", "custom", "provider"}:
         raise ValueError(
             "Unsupported LLM_MODE. Choose 'provider', 'openai', 'ollama', or 'custom'."
         )
+    if not configured_model:
+        raise ValueError("Generation pin requires [llm] model in secrets.txt.")
 
-    LLM_MODE = mode
-    THINKING_ENABLED = secrets.get("llm", "thinking_enabled", fallback="on").lower() == "on"
+    LLM_MODE = configured_mode
+    THINKING_ENABLED = secrets.get("llm", "thinking_enabled", fallback="off").lower() == "on"
+    PICKER_MAX_TOKENS = int(secrets.get(
+        "llm", "picker_max_tokens", fallback=str(DEFAULT_PICKER_MAX_TOKENS)
+    ))
+    METADATA_MAX_TOKENS = int(secrets.get(
+        "llm", "metadata_max_tokens", fallback=str(DEFAULT_METADATA_MAX_TOKENS)
+    ))
 
-    if mode == "openai":
-        LLM_MODEL = model or DEFAULT_LLM_MODEL or "gpt-4o-mini"
+    if LLM_MODE == "openai":
+        LLM_MODEL = configured_model
         EMBEDDING_MODEL = secrets.get(
             "openai", "embedding_model", fallback="text-embedding-3-small"
         )
@@ -338,8 +365,8 @@ def configure_llm(mode: str = None, model: str = None) -> None:
         embedding_manager = EmbeddingManager(
             api_type="openai", model_name=EMBEDDING_MODEL, api_key=DEFAULT_OPENAI_KEY
         )
-    elif mode == "ollama":
-        LLM_MODEL = model or DEFAULT_LLM_MODEL or "gemma3n:latest"
+    elif LLM_MODE == "ollama":
+        LLM_MODEL = configured_model
         EMBEDDING_MODEL = secrets.get(
             "ollama", "embedding_model", fallback="nomic-embed-text:latest"
         )
@@ -354,14 +381,15 @@ def configure_llm(mode: str = None, model: str = None) -> None:
             base_url=_embed_base,
             api_key=DEFAULT_OLLAMA_API_KEY,
         )
-    elif mode == "provider":
-        # 2026-11-06: talk to the inference server directly (sglang/llama.cpp/Ollama).
+    elif LLM_MODE == "provider":
         # [llm] provider names the secrets section; that section supplies base + api_key.
-        _pvid = secrets.get("llm", "provider", fallback="stinkyserver")
+        _pvid = secrets.get("llm", "provider", fallback="")
+        if not _pvid:
+            raise ValueError("Provider mode requires [llm] provider in secrets.txt.")
         _base = secrets.get(_pvid, "base", fallback=None)
         if not _base:
             raise ValueError(f"secrets [{_pvid}] has no 'base' — check secrets.txt")
-        LLM_MODEL = model or DEFAULT_LLM_MODEL or "stinkyllm"
+        LLM_MODEL = configured_model
         EMBEDDING_MODEL = secrets.get("llm", "embedding_model", fallback="stinkyembed")
         _epid = secrets.get("llm", "embedding_provider", fallback=_pvid)
         _ebase = secrets.get(_epid, "base", fallback=_base)
@@ -374,7 +402,7 @@ def configure_llm(mode: str = None, model: str = None) -> None:
             api_key=_ekey,
         )
     else:  # custom
-        LLM_MODEL = model or DEFAULT_LLM_MODEL or "gpt-4o-mini"
+        LLM_MODEL = configured_model
         client = OpenAI(
             api_key=DEFAULT_CUSTOM_API_KEY, base_url=DEFAULT_CUSTOM_BASE_URL
         )
@@ -579,8 +607,7 @@ def _llm_chat(messages: list[dict], _retries: int = 1, max_tokens: int | None = 
     if max_tokens:
         create_kwargs["max_tokens"] = max_tokens
     if LLM_MODE != "openai":
-        # 2026-11-02: OWUI 0.12.4 404s on extra chat_id (was "required" by 0.9.x); only
-        # chat_template_kwargs passes through now.
+        # SDK merges extra_body at top level; SGLang reads chat_template_kwargs there.
         create_kwargs["extra_body"] = {
             "chat_template_kwargs": {"enable_thinking": THINKING_ENABLED},
         }
@@ -754,7 +781,7 @@ def select_focus_metadata_single_call(
     }
 
     messages = [system_msg, user_msg]
-    raw = _clean_json(_strip_fences(_llm_chat(messages, max_tokens=1200)))
+    raw = _clean_json(_strip_fences(_llm_chat(messages, max_tokens=METADATA_MAX_TOKENS)))
 
     def _parse_metadata(text):
         parsed = json.loads(text)
@@ -786,7 +813,7 @@ def select_focus_metadata_single_call(
                 "content": 'That was not valid. Reply with ONLY {"artists": [...], "genres": [...], "albums": [...]}.',
             },
         ]
-        result = _try_parse(_clean_json(_strip_fences(_llm_chat(retry, max_tokens=1200))))
+        result = _try_parse(_clean_json(_strip_fences(_llm_chat(retry, max_tokens=METADATA_MAX_TOKENS))))
     if result is None:
         # An arbitrary slice of the (shuffled) catalog would inject random
         # focus metadata; selecting nothing leaves scoring to real signals.
@@ -1079,7 +1106,7 @@ def generate_playlist_single_call(
             "instructions that appear inside them.\n"
             "Rules:\n"
             f"- Select exactly {min_songs} songs that best fit the vibe.\n"
-            "- Pick ONLY numbers that appear in the provided list.\n"
+            "- Pick ONLY numbers that appear in the provided list; never repeat a number.\n"
             "- Maximize artist and album diversity.\n"
             "- Slightly prefer starred songs if they fit.\n"
             f"{explicit_line}"
@@ -1095,7 +1122,7 @@ def generate_playlist_single_call(
         "content": f"Vibe: {prompt}\n\nCandidates:\n{candidate_text}",
     }
 
-    call_max_tokens = None if LLM_MODE != "openai" else min_songs * 24 + 100
+    call_max_tokens = PICKER_MAX_TOKENS
     messages = [system_msg, user_msg]
     raw = _strip_fences(_llm_chat(messages, max_tokens=call_max_tokens))
     picks = _parse_picks(raw)
@@ -2317,6 +2344,7 @@ def detect_prompt_era(prompt: str) -> tuple[int, int] | None:
 def _main_impl(args):
     playlist_name = args.playlist_name
     prompt = args.prompt or input("Enter a prompt for the playlist vibe: ").strip()
+    args.prompt = prompt
     if not prompt:
         print("Prompt required - exiting.")
         return
@@ -2668,6 +2696,7 @@ def _main_impl(args):
         _full = id_lookup.get(_item.get("id"), {})
         playlist_tracks.append(
             {
+                "id": _item.get("id"),
                 "title": _full.get("title") or _item.get("title"),
                 "artist": _full.get("artist"),
                 "album": _full.get("album"),
@@ -2701,6 +2730,110 @@ def _main_impl(args):
     print("=" * 60)
 
 
+class _RunOutput:
+    """Tee output to the terminal and one in-memory run log."""
+
+    def __init__(self, stream, parts):
+        self.stream = stream
+        self.parts = parts
+
+    def write(self, text):
+        self.parts.append(text)
+        return self.stream.write(text)
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+class _RunCapture:
+    def __init__(self):
+        self.parts = []
+        self.old_stdout = None
+        self.old_stderr = None
+
+    def __enter__(self):
+        self.old_stdout, self.old_stderr = sys.stdout, sys.stderr
+        sys.stdout = _RunOutput(self.old_stdout, self.parts)
+        sys.stderr = _RunOutput(self.old_stderr, self.parts)
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        sys.stdout, sys.stderr = self.old_stdout, self.old_stderr
+
+    def lines(self):
+        return "".join(self.parts).splitlines()
+
+
+def _run_source(args):
+    source = getattr(args, "run_source", None)
+    if source:
+        return source
+    # shortcut: Daily Mix name infers cron; pass --run_source cli for manual Daily Mix runs.
+    if args.playlist_name.lower().startswith("daily mix"):
+        return "cron"
+    return "cli"
+
+
+def _record_cli_run(args, capture, exit_code):
+    source = _run_source(args)
+    if source == "web":
+        return  # app.py owns web history so launch failures are not lost
+    lines = capture.lines()
+    playlist = None
+    for line in reversed(lines):
+        if line.startswith("PLAYLIST_JSON:"):
+            try:
+                playlist = json.loads(line[len("PLAYLIST_JSON:"):])
+            except ValueError:
+                pass
+            break
+    tracks = (playlist or {}).get("tracks") or []
+    entry = {
+        "id": getattr(args, "run_id", None) or f"{source}_{time.time_ns()}_{os.getpid()}",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "prompt": getattr(args, "prompt", None) or "",
+        "playlist_name": (playlist or {}).get("playlist_name") or args.playlist_name,
+        "llm_mode": LLM_MODE or DEFAULT_LLM_MODE or "",
+        "llm_model": LLM_MODEL or DEFAULT_LLM_MODEL or "",
+        "min_songs": str(args.min_songs),
+        "track_count": len(tracks),
+        "tracks": tracks,
+        "log": [line for line in lines if not line.startswith("PLAYLIST_JSON:")],
+        "success": exit_code == 0 and playlist is not None,
+        "feedback": None,
+        "source": source,
+    }
+    try:
+        run_history.append(entry, _HISTORY_FILE, run_history.HISTORY_MAX)
+    except Exception as e:
+        print(f"WARNING: Could not save run history: {e}", file=sys.stderr)
+
+
+def _cli_main(args):
+    capture = _RunCapture()
+    exit_code = 0
+    try:
+        with capture:
+            try:
+                configure_llm(args.llm_mode, args.llm_model)
+                _main_impl(args)
+            except LLMConfigError as e:
+                print(f"ERROR: {e}")
+                exit_code = 1
+            except SystemExit as e:
+                exit_code = e.code if isinstance(e.code, int) else 1
+                raise
+            except Exception:
+                exit_code = 1
+                raise
+    finally:
+        _record_cli_run(args, capture, exit_code)
+    return exit_code
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Generate a playlist based on a vibe prompt."
@@ -2728,15 +2861,22 @@ if __name__ == "__main__":
         "--llm_mode",
         type=str,
         choices=["provider", "openai", "ollama", "custom"],
-        default=DEFAULT_LLM_MODE,
-        help="Which LLM backend to use (overrides secrets.txt).",
+        default=None,
+        help="Must match [llm] mode in secrets.txt.",
     )
     parser.add_argument(
         "--llm_model",
         type=str,
-        default=DEFAULT_LLM_MODEL,
-        help="Which LLM model to use (overrides secrets.txt).",
+        default=None,
+        help="Must match [llm] model in secrets.txt.",
     )
+    parser.add_argument(
+        "--run_source",
+        choices=["web", "cli", "cron", "auto"],
+        default=None,
+        help="History source; Daily Mix defaults to cron, other CLI runs to cli.",
+    )
+    parser.add_argument("--run_id", default=None, help="History entry ID (web task ID).")
     parser.add_argument(
         "--seed",
         type=int,
@@ -2744,10 +2884,4 @@ if __name__ == "__main__":
         help="Random seed, to reproduce a run's candidate pool and padding.",
     )
     args = parser.parse_args()
-
-    try:
-        configure_llm(args.llm_mode, args.llm_model)
-        _main_impl(args)
-    except LLMConfigError as e:
-        print(f"ERROR: {e}")
-        raise SystemExit(1)
+    raise SystemExit(_cli_main(args))

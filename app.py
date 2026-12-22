@@ -20,6 +20,7 @@ import uuid
 from urllib.parse import urlparse
 from werkzeug.utils import secure_filename
 import music_processing
+import run_history
 from ollama_utils import normalize_ollama_url
 
 app = Flask(__name__)
@@ -47,32 +48,24 @@ output_queues = {}
 # so a run can be cancelled from the browser (see /cancel_dj/<task_id>).
 dj_processes = {}
 
-# Last N naviDJ runs (prompt, decision log, tracks, feedback), persisted so
-# runs can be reviewed/annotated from the History tab.
-HISTORY_FILE = os.path.join(APP_DIR, 'playlist_history.json')
-HISTORY_MAX = 10
-# ponytail: in-process lock only; enough for the single-process Flask dev
-# server, add file locking if this ever runs multi-process.
-history_lock = Lock()
+# Shared by web and CLI processes; run_history handles cross-process locking.
+HISTORY_FILE = run_history.DEFAULT_FILE
+HISTORY_MAX = run_history.HISTORY_MAX
 
 
 def read_history():
-    try:
-        with open(HISTORY_FILE) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
+    return run_history.read(HISTORY_FILE)
 
 
 def write_history(history):
-    with open(HISTORY_FILE, 'w') as f:
-        json.dump(history, f, indent=2)
+    run_history.write(HISTORY_FILE, history)
 
 
 # Config keys (case-insensitive, matched by key name regardless of section)
 # that hold secret values. These are never sent to the browser and are only
 # overwritten on save if the submitted value is non-blank.
 SECRET_KEY_NAMES = {"openai_key", "api_key", "password", "client_secret"}
+PINNED_LLM_KEYS = {"mode", "provider", "model", "thinking_enabled", "chunk_size", "picker_max_tokens", "metadata_max_tokens", "context_length", "max_tokens"}
 
 
 def is_secret_key(key):
@@ -128,6 +121,8 @@ def write_secrets(config_data):
     """
     secrets = configparser.ConfigParser(interpolation=None)
     current = read_secrets()
+    pinned_provider = current.get("llm", "provider", fallback="stinkyserver")
+    pinned_mode = current.get("llm", "mode", fallback="provider").lower()
 
     # Start from the existing on-disk config.
     for section in current.sections():
@@ -142,6 +137,13 @@ def write_secrets(config_data):
         if not secrets.has_section(section):
             secrets.add_section(section)
         for key, val in fields.items():
+            pinned_endpoint = (
+                pinned_mode == "provider"
+                and section.lower() == pinned_provider.lower()
+                and key.lower() == "base"
+            )
+            if pinned_endpoint or (section.lower() == "llm" and key.lower() in PINNED_LLM_KEYS):
+                raise ValueError("Generation settings are pinned in secrets.txt; edit that file directly.")
             val = "" if val is None else str(val)
             if is_secret_key(key) and val == "":
                 continue  # blank secret field = keep existing value
@@ -359,6 +361,8 @@ def update_config():
 @app.route('/run_dj', methods=['POST'])
 def run_dj():
     data = request.json or {}
+    if data.get('llm_mode') or data.get('llm_model'):
+        return jsonify({'error': 'Generation provider/model are pinned in secrets.txt'}), 400
     queue = Queue()
     task_id = f"dj_{time.time()}"
     output_queues[task_id] = queue
@@ -375,21 +379,32 @@ def run_dj():
                 args += ['--prompt', str(data.get('prompt'))]
             if data.get('min_songs'):
                 args += ['--min_songs', str(data.get('min_songs'))]
-            # Per-run overrides of naviDJ's own --llm_mode/--llm_model args
-            # (falls back to secrets.txt when not provided).
-            if data.get('llm_mode'):
-                args += ['--llm_mode', str(data.get('llm_mode'))]
-            if data.get('llm_model'):
-                args += ['--llm_model', str(data.get('llm_model'))]
+            args += ['--run_source', 'web', '--run_id', task_id]
 
-            # Use chunk_size from config
-            chunk_size = secrets.get('llm', 'chunk_size', fallback='500')
+            # Use chunk_size from config; browser cannot override generation settings.
+            chunk_size = secrets.get('llm', 'chunk_size', fallback='200')
             args += ['--chunk_size', str(chunk_size)]
 
             try:
                 process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             except Exception as e:
-                queue.put(f"ERROR: Failed to start naviDJ: {e}")
+                error_line = f"ERROR: Failed to start naviDJ: {e}"
+                run_history.append({
+                    'id': task_id,
+                    'timestamp': datetime.now(timezone.utc).isoformat(),
+                    'prompt': str(data.get('prompt', '')),
+                    'playlist_name': str(data.get('playlist_name', '')),
+                    'llm_mode': str(secrets.get('llm', 'mode', fallback='')),
+                    'llm_model': str(secrets.get('llm', 'model', fallback='')),
+                    'min_songs': str(data.get('min_songs', '')),
+                    'track_count': 0,
+                    'tracks': [],
+                    'log': [error_line],
+                    'success': False,
+                    'feedback': None,
+                    'source': 'web',
+                }, HISTORY_FILE, HISTORY_MAX)
+                queue.put(error_line)
                 return
 
             dj_processes[task_id] = process
@@ -424,19 +439,17 @@ def run_dj():
                 'timestamp': datetime.now(timezone.utc).isoformat(),
                 'prompt': str(data.get('prompt', '')),
                 'playlist_name': (playlist or {}).get('playlist_name') or str(data.get('playlist_name', '')),
-                'llm_mode': str(data.get('llm_mode') or secrets.get('llm', 'mode', fallback='')),
-                'llm_model': str(data.get('llm_model') or secrets.get('llm', 'model', fallback='')),
+                'llm_mode': str(secrets.get('llm', 'mode', fallback='')),
+                'llm_model': str(secrets.get('llm', 'model', fallback='')),
                 'min_songs': str(data.get('min_songs', '')),
                 'track_count': len(tracks),
                 'tracks': tracks,
                 'log': captured,  # full decision process as emitted by naviDJ
                 'success': rc == 0 and playlist is not None,
                 'feedback': None,
+                'source': 'web',
             }
-            with history_lock:
-                history = read_history()
-                history.append(entry)
-                write_history(history[-HISTORY_MAX:])
+            run_history.append(entry, HISTORY_FILE, HISTORY_MAX)
         except Exception as e:
             queue.put(f"ERROR: {e}")
         finally:
@@ -474,8 +487,7 @@ def cancel_dj(task_id):
 
 @app.route('/playlist_history')
 def playlist_history():
-    with history_lock:
-        history = read_history()
+    history = read_history()
     history.reverse()  # most recent first
     return jsonify(history)
 
@@ -485,13 +497,9 @@ def playlist_history_feedback(entry_id):
     text = ((request.get_json(silent=True) or {}).get('text') or '').strip()
     if not text:
         return jsonify({'error': 'Feedback text required'}), 400
-    with history_lock:
-        history = read_history()
-        for entry in history:
-            if entry.get('id') == entry_id:
-                entry['feedback'] = {'text': text, 'at': datetime.now(timezone.utc).isoformat()}
-                write_history(history)
-                return jsonify(entry)
+    entry = run_history.set_feedback(entry_id, text, HISTORY_FILE)
+    if entry is not None:
+        return jsonify(entry)
     return jsonify({'error': 'Entry not found'}), 404
 
 @app.route('/run_library', methods=['POST'])
