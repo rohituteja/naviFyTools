@@ -31,7 +31,7 @@ Agreed scope from the 2026-07-12 audit (three-agent sweep of naviDJ.py, app.py/U
 
 1. naviDJ emits structured `PLAYLIST_JSON:` final line; frontend renders the tracklist.
 2. Structured progress view instead of raw log dump (raw log behind a toggle).
-3. UX: double-submit guard, cancel, prompt history (localStorage), per-run model override + echo of model/config used.
+3. UX: double-submit guard, cancel, prompt history (localStorage), saved-default model editing + echo of model/config used. Per-run web provider/model overrides remain rejected.
 4. `run_dj` error handling — surface subprocess launch failures instead of silent dead stream.
 
 ## Workstream D — Bug & reliability sweep

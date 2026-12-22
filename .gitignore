@@ -15,6 +15,8 @@ venv/
 .idea/
 .vscode/
 secrets.txt*
+llm_config.json
+.llm-config-*
 
 # Local agent tooling, notes, one-off scripts
 .agents/

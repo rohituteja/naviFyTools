@@ -28,29 +28,57 @@ document.getElementById('configForm').addEventListener('submit', async (e) => {
 });
 
 // LLM Configuration Management
-let currentLlmMode = 'openai';
+let currentLlmProvider = 'stinkyserver';
 let currentLlmModel = '';
 let currentEmbeddingModel = '';
 let embeddingProvider = 'stinkyembed';
 
-// Function to show/hide API configuration sections
-function toggleApiConfig() {
-    // 2026-11-06: providers are secrets sections, configured by the generic
-    // section list below — there is no per-provider panel to toggle any more.
+function toggleApiConfig(providerId) {
+    document.querySelectorAll('[data-provider-config]').forEach(panel => {
+        panel.style.display = panel.getAttribute('data-provider-config') === providerId ? 'block' : 'none';
+    });
 }
 
-// Generation model is a config-file pin, not a browser-selectable setting.
-function fetchModels() {
-    const modelSelect = document.getElementById('llmModelSelect');
-    if (!modelSelect) return;
-    modelSelect.disabled = true;
-    const model = currentLlmModel || 'pinned in secrets.txt';
-    modelSelect.innerHTML = '';
+function addModelOption(select, model, selected = false) {
     const option = document.createElement('option');
     option.value = model;
-    option.textContent = model;
-    option.selected = true;
-    modelSelect.appendChild(option);
+    option.textContent = model || 'Select a model';
+    option.selected = selected;
+    select.appendChild(option);
+}
+
+async function fetchModels(providerId, preserveModel) {
+    const modelSelect = document.getElementById('llmModelSelect');
+    if (!modelSelect) return;
+    if (preserveModel === undefined) {
+        preserveModel = currentLlmModel || modelSelect.value || '';
+    }
+    modelSelect.disabled = true;
+    modelSelect.innerHTML = '<option value="">Loading models...</option>';
+    try {
+        const response = await fetch(`/get_models/${encodeURIComponent(providerId)}`);
+        const result = await response.json();
+        if (result.error) throw new Error(result.error);
+        const models = Array.isArray(result) ? result : [];
+        if (models.length) {
+            modelSelect.innerHTML = '';
+            const selected = preserveModel && models.includes(preserveModel) ? preserveModel : models[0];
+            models.forEach(model => addModelOption(modelSelect, model, model === selected));
+            // A saved model remains selectable even if discovery omits it.
+            if (preserveModel && !models.includes(preserveModel)) {
+                addModelOption(modelSelect, preserveModel, true);
+            }
+            currentLlmModel = modelSelect.value;
+            modelSelect.disabled = false;
+            return;
+        }
+    } catch (error) {
+        console.error('Error fetching generation models:', error);
+    }
+    // Failed/empty discovery must not erase the saved default.
+    modelSelect.innerHTML = '';
+    addModelOption(modelSelect, preserveModel, true);
+    modelSelect.disabled = true;
 }
 
 // Function to fetch and populate embedding models
@@ -113,13 +141,13 @@ async function fetchEmbeddingModels(apiType) {
 }
 
 
-// LLM mode change handler for config
+// Generation provider change handler for saved defaults
 document.getElementById('llmModeSelect')?.addEventListener('change', async function(e) {
-    const mode = e.target.value;
-    currentLlmMode = mode;
-    toggleApiConfig(mode);
-    await fetchModels(mode);
-    await fetchEmbeddingModels(mode);
+    const provider = e.target.value;
+    currentLlmProvider = provider;
+    currentLlmModel = '';
+    toggleApiConfig(provider);
+    await fetchModels(provider, '');
 });
 
 // LLM model change handler for config
@@ -157,7 +185,7 @@ document.getElementById('thinkingToggle')?.addEventListener('change', async func
 
 // --------------------------------------------------
 // naviDJ tab: prompt history, structured progress, tracklist, cancel,
-// per-run model override.
+// saved generation defaults; per-run provider/model overrides are rejected.
 // --------------------------------------------------
 
 const DJ_PROMPT_HISTORY_KEY = 'naviDJ_promptHistory';
@@ -875,7 +903,7 @@ function renderHistoryEntry(entry) {
 
     panel.innerHTML = `
         <h6>${escapeHtml(entry.playlist_name || 'playlist')} — ${escapeHtml(entry.track_count)} tracks${failed}</h6>
-        <div class="history-meta"><span class="badge text-bg-secondary">${escapeHtml(source)}</span> · ${escapeHtml(new Date(entry.timestamp).toLocaleString())} · ${escapeHtml(entry.llm_mode || '')} / ${escapeHtml(entry.llm_model || '')}</div>
+        <div class="history-meta"><span class="badge text-bg-secondary">${escapeHtml(source)}</span> · ${escapeHtml(new Date(entry.timestamp).toLocaleString())} · ${escapeHtml(entry.llm_provider || entry.llm_mode || '')} / ${escapeHtml(entry.llm_model || '')}</div>
         <div><span class="form-label">prompt</span>${promptHtml}</div>
         <details><summary>tracklist (${escapeHtml(entry.track_count)})</summary>
             <ol class="track-list">${renderHistoryTracklist(entry.tracks)}</ol>
@@ -963,47 +991,42 @@ document.addEventListener('DOMContentLoaded', function() {
     async function initializeLlmConfig() {
         const llmModeSelect = document.getElementById('llmModeSelect');
         if (llmModeSelect) {
-            // Get the initially selected mode from the dropdown
-            currentLlmMode = llmModeSelect.value;
-            
-            // Show the correct API configuration section
-            toggleApiConfig(currentLlmMode);
-            
-            // Fetch current config to get the selected model
+            const llmModelSelect = document.getElementById('llmModelSelect');
+            currentLlmProvider = llmModeSelect.value || currentLlmProvider;
+            currentLlmModel = llmModelSelect ? llmModelSelect.value : '';
+            toggleApiConfig(currentLlmProvider);
+
             try {
                 const response = await fetch('/get_config');
                 const config = await response.json();
-                
+                if (config.llm && config.llm.provider) {
+                    currentLlmProvider = config.llm.provider;
+                    llmModeSelect.value = currentLlmProvider;
+                    toggleApiConfig(currentLlmProvider);
+                }
                 if (config.llm && config.llm.model) {
                     currentLlmModel = config.llm.model;
                 }
                 if (config.llm && config.llm.embedding_provider) {
                     embeddingProvider = config.llm.embedding_provider;
                 }
-                
-                // Set thinking toggle state
                 const thinkingToggle = document.getElementById('thinkingToggle');
                 if (thinkingToggle && config.llm && config.llm.thinking_enabled) {
                     thinkingToggle.checked = config.llm.thinking_enabled.toLowerCase() === 'on';
                 }
-                
-                // Get embedding model from appropriate section
                 if (config.llm && config.llm.embedding_model) {
                     currentEmbeddingModel = config.llm.embedding_model;
-                } else if (currentLlmMode === 'ollama' && config.ollama && config.ollama.embedding_model) {
-                    currentEmbeddingModel = config.ollama.embedding_model;
-                } else if (currentLlmMode === 'openai' && config.openai && config.openai.embedding_model) {
-                    currentEmbeddingModel = config.openai.embedding_model;
+                } else if (embeddingProvider === 'ollama' && config.ollama) {
+                    currentEmbeddingModel = config.ollama.embedding_model || '';
+                } else if (embeddingProvider === 'openai' && config.openai) {
+                    currentEmbeddingModel = config.openai.embedding_model || '';
                 }
-                
-                // Fetch and populate models for the current mode
-                await fetchModels(currentLlmMode);
-                await fetchEmbeddingModels(currentLlmMode);
+                await fetchModels(currentLlmProvider);
+                await fetchEmbeddingModels(currentLlmProvider);
             } catch (error) {
                 console.error('Error initializing LLM config:', error);
-                // Still try to fetch models even if config fetch fails
-                await fetchModels(currentLlmMode);
-                await fetchEmbeddingModels(currentLlmMode);
+                await fetchModels(currentLlmProvider);
+                await fetchEmbeddingModels(currentLlmProvider);
             }
         }
     }

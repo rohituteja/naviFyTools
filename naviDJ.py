@@ -7,13 +7,14 @@ AI-powered playlist generator for Subsonic/Navidrome music servers.
 - Generates final playlist via LLM from filtered candidates.
 
 Usage:
-    python naviDJ.py [--playlist_name NAME] [--prompt PROMPT] [--min_songs N] [--llm_mode openai|ollama]
+    python naviDJ.py [--playlist_name NAME] [--prompt PROMPT] [--min_songs N]
 
 Arguments:
     --playlist_name   Name of the playlist to create or update (default: naviDJ)
     --prompt          Vibe prompt for the playlist (required if not interactive)
     --min_songs       Target/exact number of songs in the playlist (default: 35)
-    --llm_mode        LLM backend to use: openai or ollama (default: openai)
+    --llm_provider    Optional confirmation of saved provider (legacy --llm_mode alias)
+    --llm_model       Optional confirmation of saved model
 
 If arguments are omitted, the script will prompt for them interactively.
 """
@@ -31,6 +32,8 @@ import sys
 from datetime import datetime, timezone
 
 import run_history
+import llm_config
+from ollama_utils import normalize_ollama_url
 
 from tqdm import tqdm
 from openai import (
@@ -47,6 +50,7 @@ from openai import (
 import argparse
 from typing import List, Dict  # optional, only for type hints
 from collections import Counter
+from types import SimpleNamespace
 import configparser
 import logging
 from embeddings import EmbeddingManager
@@ -64,15 +68,20 @@ DEFAULT_OPENAI_KEY = secrets.get("openai", "openai_key", fallback=None)
 DEFAULT_OLLAMA_BASE = secrets.get("ollama", "ollama_base", fallback=None)
 DEFAULT_EMBED_BASE = secrets.get("ollama", "embed_base", fallback=None)  # 2026-11-02: optional dedicated embed endpoint (e.g. sglang :3537/v1); falls back to ollama_base
 DEFAULT_OLLAMA_API_KEY = secrets.get("ollama", "api_key", fallback=None) or "ollama"
-DEFAULT_CUSTOM_API_KEY = secrets.get("custom", "api_key", fallback=None)
-DEFAULT_CUSTOM_BASE_URL = secrets.get("custom", "base_url", fallback=None)
 
-DEFAULT_LLM_MODE = secrets.get("llm", "mode", fallback="openai").lower()
-DEFAULT_LLM_MODEL = secrets.get("llm", "model", fallback=None)
-DEFAULT_CHUNK_SIZE = int(secrets.get("llm", "chunk_size", fallback="200"))
-DEFAULT_THINKING_ENABLED = secrets.get("llm", "thinking_enabled", fallback="off").lower() == "on"
-DEFAULT_PICKER_MAX_TOKENS = int(secrets.get("llm", "picker_max_tokens", fallback="800"))
-DEFAULT_METADATA_MAX_TOKENS = int(secrets.get("llm", "metadata_max_tokens", fallback="600"))
+LLM_CONFIG_FILE = llm_config.CONFIG_FILE
+
+
+# Read saved JSON defaults at import for CLI defaults. configure_llm reloads
+# both files before every run so web edits take effect without a restart.
+_INITIAL_LLM_CONFIG = llm_config.load_config(LLM_CONFIG_FILE, secrets)
+_INITIAL_DEFAULTS = llm_config.public_defaults(_INITIAL_LLM_CONFIG)
+DEFAULT_LLM_MODE = _INITIAL_DEFAULTS["provider"] or "provider"
+DEFAULT_LLM_MODEL = _INITIAL_DEFAULTS["model"] or None
+DEFAULT_CHUNK_SIZE = _INITIAL_DEFAULTS["chunk_size"]
+DEFAULT_THINKING_ENABLED = _INITIAL_DEFAULTS["thinking_enabled"]
+DEFAULT_PICKER_MAX_TOKENS = _INITIAL_DEFAULTS["picker_max_tokens"]
+DEFAULT_METADATA_MAX_TOKENS = _INITIAL_DEFAULTS["metadata_max_tokens"]
 
 
 SUBSONIC_BASE_URL = secrets.get("subsonic", "BASE_URL", fallback=None)
@@ -84,8 +93,12 @@ SUBSONIC_AUTH_PARAMS = {
 }
 
 # Will be overwritten in `configure_llm` but need a placeholder so _llm_chat can be defined early.
-LLM_MODE: str = DEFAULT_LLM_MODE  # 'openai' | 'ollama'
+LLM_MODE: str = "provider"  # retained for history/log compatibility
+LLM_PROVIDER: str = DEFAULT_LLM_MODE
 LLM_MODEL: str = DEFAULT_LLM_MODEL or ""  # auto-filled later
+LLM_API: str = "openai-completions"
+LLM_BASE_URL: str = ""
+LLM_API_KEY: str = ""
 THINKING_ENABLED: bool = DEFAULT_THINKING_ENABLED
 PICKER_MAX_TOKENS = DEFAULT_PICKER_MAX_TOKENS
 METADATA_MAX_TOKENS = DEFAULT_METADATA_MAX_TOKENS
@@ -319,94 +332,91 @@ def _era_bonus(release_year, era_range: tuple[int, int] | None) -> float:
     return 0.0
 
 
-def configure_llm(mode: str = None, model: str = None) -> None:
-    """Configure generation from secrets.txt; overrides must match the pin."""
-    global LLM_MODE, LLM_MODEL, THINKING_ENABLED, client, EMBEDDING_MODEL, embedding_manager
-    global PICKER_MAX_TOKENS, METADATA_MAX_TOKENS
-
-    # Reload so web/config edits made before a run are visible to this process.
-    secrets.read(os.path.join(os.path.dirname(__file__), "secrets.txt"))
-    configured_mode = secrets.get("llm", "mode", fallback="").lower()
-    configured_model = secrets.get("llm", "model", fallback="").strip()
-    if mode is not None and mode.lower() != configured_mode:
-        raise ValueError(
-            "Generation is pinned by [llm] mode/provider/model in secrets.txt; "
-            "edit that file to retune."
-        )
-    if model is not None and model != configured_model:
-        raise ValueError(
-            "Generation is pinned by [llm] mode/provider/model in secrets.txt; "
-            "edit that file to retune."
-        )
-    if not configured_mode:
-        raise ValueError("Generation pin requires [llm] mode in secrets.txt.")
-    if configured_mode not in {"openai", "ollama", "custom", "provider"}:
-        raise ValueError(
-            "Unsupported LLM_MODE. Choose 'provider', 'openai', 'ollama', or 'custom'."
-        )
-    if not configured_model:
-        raise ValueError("Generation pin requires [llm] model in secrets.txt.")
-
-    LLM_MODE = configured_mode
-    THINKING_ENABLED = secrets.get("llm", "thinking_enabled", fallback="off").lower() == "on"
-    PICKER_MAX_TOKENS = int(secrets.get(
-        "llm", "picker_max_tokens", fallback=str(DEFAULT_PICKER_MAX_TOKENS)
-    ))
-    METADATA_MAX_TOKENS = int(secrets.get(
-        "llm", "metadata_max_tokens", fallback=str(DEFAULT_METADATA_MAX_TOKENS)
-    ))
-
-    if LLM_MODE == "openai":
-        LLM_MODEL = configured_model
-        EMBEDDING_MODEL = secrets.get(
-            "openai", "embedding_model", fallback="text-embedding-3-small"
-        )
-        client = OpenAI(api_key=DEFAULT_OPENAI_KEY)
+def _configure_embeddings(secrets, provider_id, base):
+    """Keep legacy embedding providers independent from generation selection."""
+    global EMBEDDING_MODEL, embedding_manager
+    mode = secrets.get("llm", "mode", fallback="provider").lower()
+    if mode == "openai":
+        EMBEDDING_MODEL = secrets.get("openai", "embedding_model", fallback="text-embedding-3-small")
         embedding_manager = EmbeddingManager(
             api_type="openai", model_name=EMBEDDING_MODEL, api_key=DEFAULT_OPENAI_KEY
         )
-    elif LLM_MODE == "ollama":
-        LLM_MODEL = configured_model
-        EMBEDDING_MODEL = secrets.get(
-            "ollama", "embedding_model", fallback="nomic-embed-text:latest"
-        )
-        client = OpenAI(api_key=DEFAULT_OLLAMA_API_KEY, base_url=DEFAULT_OLLAMA_BASE)
-        _embed_base = DEFAULT_EMBED_BASE or DEFAULT_OLLAMA_BASE
-        # 2026-11-02: sglang :3537 serves OpenAI-style /v1/embeddings only; ollama-type paths
-        # (/api/embed) don't exist there. /v1 base => openai api_type (requests go to {base}/embeddings).
+    elif mode == "ollama":
+        EMBEDDING_MODEL = secrets.get("ollama", "embedding_model", fallback="nomic-embed-text:latest")
+        ollama_base = secrets.get("ollama", "base", fallback=DEFAULT_OLLAMA_BASE)
+        _embed_base = secrets.get("ollama", "embed_base", fallback=DEFAULT_EMBED_BASE) or ollama_base
+        # sglang :3537 serves OpenAI-style /v1/embeddings only.
         _embed_type = "openai" if _embed_base.rstrip("/").endswith("/v1") else "ollama"
         embedding_manager = EmbeddingManager(
             api_type=_embed_type,
             model_name=EMBEDDING_MODEL,
             base_url=_embed_base,
-            api_key=DEFAULT_OLLAMA_API_KEY,
+            api_key=secrets.get("ollama", "api_key", fallback=DEFAULT_OLLAMA_API_KEY),
         )
-    elif LLM_MODE == "provider":
-        # [llm] provider names the secrets section; that section supplies base + api_key.
-        _pvid = secrets.get("llm", "provider", fallback="")
-        if not _pvid:
-            raise ValueError("Provider mode requires [llm] provider in secrets.txt.")
-        _base = secrets.get(_pvid, "base", fallback=None)
-        if not _base:
-            raise ValueError(f"secrets [{_pvid}] has no 'base' — check secrets.txt")
-        LLM_MODEL = configured_model
+    elif mode == "custom":
+        EMBEDDING_MODEL = None
+        embedding_manager = None
+    else:
+        # Provider mode historically used [llm] embedding_provider/model and
+        # an OpenAI-compatible endpoint. stinkyembed therefore stays separate
+        # from whichever generation provider JSON selects.
         EMBEDDING_MODEL = secrets.get("llm", "embedding_model", fallback="stinkyembed")
-        _epid = secrets.get("llm", "embedding_provider", fallback=_pvid)
-        _ebase = secrets.get(_epid, "base", fallback=_base)
+        _epid = secrets.get("llm", "embedding_provider", fallback=provider_id)
+        _ebase = secrets.get(_epid, "base", fallback=base)
         _ekey = secrets.get(_epid, "api_key", fallback="local")
-        client = OpenAI(api_key=secrets.get(_pvid, "api_key", fallback="local"), base_url=_base)
         embedding_manager = EmbeddingManager(
             api_type="openai",
             model_name=EMBEDDING_MODEL,
             base_url=_ebase,
             api_key=_ekey,
         )
-    else:  # custom
-        LLM_MODEL = configured_model
-        client = OpenAI(
-            api_key=DEFAULT_CUSTOM_API_KEY, base_url=DEFAULT_CUSTOM_BASE_URL
-        )
-        embedding_manager = None
+
+
+def configure_llm(mode: str = None, model: str = None) -> None:
+    """Configure generation from saved JSON provider/model defaults.
+
+    Command-line compatibility arguments may only confirm the saved selection;
+    they cannot silently choose another provider or model for a run.
+    """
+    global LLM_MODE, LLM_PROVIDER, LLM_MODEL, LLM_API, LLM_BASE_URL, LLM_API_KEY
+    global THINKING_ENABLED, client, PICKER_MAX_TOKENS, METADATA_MAX_TOKENS
+
+    # Reload so web/config edits made before a run are visible to this process.
+    secrets.read(os.path.join(os.path.dirname(__file__), "secrets.txt"))
+    config = llm_config.load_config(LLM_CONFIG_FILE, secrets)
+    providers = llm_config.provider_map(config)
+    saved_provider, saved_model = llm_config.selection(config)
+    if not saved_provider or saved_provider not in providers:
+        raise ValueError("Saved generation provider is missing from llm_config.json models.providers")
+    if not saved_model:
+        raise ValueError("Saved generation model is required in llm_config.json agents.defaults.model.primary")
+    if mode is not None:
+        requested = str(mode).strip()
+        if requested.lower() != "provider" and requested.lower() != saved_provider.lower():
+            raise ValueError("Run provider/model must match the saved defaults in llm_config.json")
+    if model is not None and model != saved_model:
+        raise ValueError("Run provider/model must match the saved defaults in llm_config.json")
+
+    provider = providers[saved_provider]
+    api = llm_config.normalize_api(provider.get("api", "openai-completions"))
+    base = str(provider.get("baseUrl", provider.get("base_url", provider.get("base", "")))).rstrip("/")
+    if not base:
+        raise ValueError(f"Generation provider '{saved_provider}' has no baseUrl")
+    api_key = llm_config.api_key(provider)
+
+    LLM_MODE = "provider"
+    LLM_PROVIDER = saved_provider
+    LLM_MODEL = saved_model
+    LLM_API = api
+    LLM_BASE_URL = base
+    LLM_API_KEY = api_key
+    client = None if api == "ollama" else OpenAI(api_key=api_key or "local", base_url=base)
+
+    defaults = llm_config.public_defaults(config)
+    THINKING_ENABLED = defaults["thinking_enabled"]
+    PICKER_MAX_TOKENS = defaults["picker_max_tokens"]
+    METADATA_MAX_TOKENS = defaults["metadata_max_tokens"]
+    _configure_embeddings(secrets, saved_provider, base)
 
 
 # --------------------------------------------------
@@ -555,29 +565,26 @@ class LLMConfigError(RuntimeError):
 
 
 def _llm_config_error(exc: Exception) -> LLMConfigError:
-    status = getattr(exc, "status_code", None) or "?"
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None) or "?"
     return LLMConfigError(
         f"LLM provider rejected the request ({type(exc).__name__}, HTTP {status}) "
-        f"for model '{LLM_MODEL}' (mode={LLM_MODE}). Check the provider and model in Config."
+        f"for provider '{LLM_PROVIDER}' model '{LLM_MODEL}'. Check the provider and model in llm_config.json."
     )
 
 
 def check_llm_model_available() -> None:
-    """Warn early when the provider's model list doesn't include LLM_MODEL.
-    Only a warning: some servers answer for any model name, and a run should
-    not fail on a listing quirk."""
-    if client is None:
-        return
+    """Warn on discovery failure or an unadvertised saved model, never switch."""
     try:
-        ids = [m.id for m in client.models.list()]
-    except _LLM_CONFIG_ERRORS + (APIConnectionError, APITimeoutError) as e:
-        print(f"WARNING: Could not list models from the LLM provider ({type(e).__name__}).")
-        return
-    except Exception:
+        ids = llm_config.discover_models({
+            "baseUrl": LLM_BASE_URL, "api": LLM_API, "apiKey": LLM_API_KEY,
+        })
+    except Exception as exc:
+        print(f"WARNING: Could not list models from {LLM_PROVIDER} ({type(exc).__name__}).")
         return
     if ids and LLM_MODEL not in ids:
         print(
-            f"WARNING: Model '{LLM_MODEL}' is not in the provider's model list "
+            f"WARNING: Model '{LLM_MODEL}' is not in the {LLM_PROVIDER} model list "
             f"({', '.join(ids[:8])}); the run may fail."
         )
 
@@ -598,36 +605,64 @@ def _llm_chat(messages: list[dict], _retries: int = 1, max_tokens: int | None = 
             m["content"] = json.dumps(c) if isinstance(c, (dict, list)) else str(c)
         safe_messages.append(m)
 
-    create_kwargs = dict(
-        model=LLM_MODEL,
-        messages=safe_messages,
-        stream=False,
-        response_format={"type": "json_object"},
-    )
-    if max_tokens:
-        create_kwargs["max_tokens"] = max_tokens
-    if LLM_MODE != "openai":
-        # SDK merges extra_body at top level; SGLang reads chat_template_kwargs there.
-        create_kwargs["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": THINKING_ENABLED},
-        }
+    is_ollama = LLM_API == "ollama"
+    if is_ollama:
+        create_kwargs = dict(
+            model=LLM_MODEL,
+            messages=safe_messages,
+            stream=False,
+            think=THINKING_ENABLED,
+        )
+        if max_tokens:
+            create_kwargs["options"] = {"num_predict": max_tokens}
+    else:
+        create_kwargs = dict(
+            model=LLM_MODEL,
+            messages=safe_messages,
+            stream=False,
+            response_format={"type": "json_object"},
+        )
+        if max_tokens:
+            create_kwargs["max_tokens"] = max_tokens
+        if LLM_MODE != "openai":
+            # SDK merges extra_body at top level; SGLang reads it there.
+            create_kwargs["extra_body"] = {
+                "chat_template_kwargs": {"enable_thinking": THINKING_ENABLED},
+            }
+
+    def _native_call(kwargs: dict):
+        headers = {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
+        response = requests.post(
+            normalize_ollama_url(LLM_BASE_URL) + "/chat",
+            json=kwargs,
+            headers=headers,
+            timeout=600,
+        )
+        response.raise_for_status()
+        data = response.json()
+        message = data.get("message") or {}
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=message.get("content") or "",
+            reasoning_content=message.get("reasoning_content") or message.get("reasoning") or "",
+        ))])
 
     def _call(kwargs: dict):
-        """
-        Call the chat completion endpoint, retrying transient errors (rate
-        limit, timeout, connection failure, 5xx) with exponential backoff
-        (2s/4s/8s). Non-transient errors (auth, bad request, etc.) propagate
-        on the first failure so the caller's existing fallback/workaround
-        handling still applies without delay.
-        """
+        """Call the configured API, retrying only transient failures."""
         last_err = None
         total_attempts = len(_LLM_RETRY_DELAYS) + 1
         for attempt, delay in enumerate((0,) + _LLM_RETRY_DELAYS, start=1):
             if delay:
                 time.sleep(delay)
             try:
+                if is_ollama:
+                    return _native_call(kwargs)
                 return client.chat.completions.create(**kwargs)
-            except _TRANSIENT_LLM_ERRORS as e:
+            except _TRANSIENT_LLM_ERRORS + (requests.RequestException,) as e:
+                if isinstance(e, requests.RequestException):
+                    response = getattr(e, "response", None)
+                    status = getattr(response, "status_code", None)
+                    if status is not None and 400 <= status < 500 and status != 429:
+                        raise
                 last_err = e
                 if attempt < total_attempts:
                     logging.warning(
@@ -653,6 +688,12 @@ def _llm_chat(messages: list[dict], _retries: int = 1, max_tokens: int | None = 
             resp = _call(create_kwargs)
     except _LLM_CONFIG_ERRORS as e:
         raise _llm_config_error(e) from None
+    except requests.HTTPError as e:
+        response = getattr(e, "response", None)
+        status = getattr(response, "status_code", None)
+        if status is not None and 400 <= status < 500:
+            raise _llm_config_error(e) from None
+        raise
     except BadRequestError as e:
         err_text = str(e).lower()
         extra_body = create_kwargs.get("extra_body") or {}
@@ -2351,7 +2392,7 @@ def _main_impl(args):
 
     print("=== NaviDJ - AI Playlist Generator ===")
     print("=" * 60)
-    print(f"Using LLM backend: {LLM_MODE} (model: {LLM_MODEL})")
+    print(f"Using LLM backend: {LLM_PROVIDER} ({LLM_API}, model: {LLM_MODEL})")
     seed = getattr(args, "seed", None)
     if seed is not None:
         random.seed(seed)
@@ -2796,7 +2837,8 @@ def _record_cli_run(args, capture, exit_code):
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "prompt": getattr(args, "prompt", None) or "",
         "playlist_name": (playlist or {}).get("playlist_name") or args.playlist_name,
-        "llm_mode": LLM_MODE or DEFAULT_LLM_MODE or "",
+        "llm_mode": LLM_MODE or "provider",
+        "llm_provider": LLM_PROVIDER or DEFAULT_LLM_MODE or "",
         "llm_model": LLM_MODEL or DEFAULT_LLM_MODEL or "",
         "min_songs": str(args.min_songs),
         "track_count": len(tracks),
@@ -2818,7 +2860,8 @@ def _cli_main(args):
     try:
         with capture:
             try:
-                configure_llm(args.llm_mode, args.llm_model)
+                provider = getattr(args, "llm_provider", None) or getattr(args, "llm_mode", None)
+                configure_llm(provider, args.llm_model)
                 _main_impl(args)
             except LLMConfigError as e:
                 print(f"ERROR: {e}")
@@ -2858,17 +2901,22 @@ if __name__ == "__main__":
         help="Number of songs per LLM chunk (adjust based on context size).",
     )
     parser.add_argument(
+        "--llm_provider",
+        type=str,
+        default=None,
+        help="Optional saved provider ID; must match llm_config.json.",
+    )
+    parser.add_argument(
         "--llm_mode",
         type=str,
-        choices=["provider", "openai", "ollama", "custom"],
         default=None,
-        help="Must match [llm] mode in secrets.txt.",
+        help="Deprecated alias for --llm_provider; must match saved provider.",
     )
     parser.add_argument(
         "--llm_model",
         type=str,
         default=None,
-        help="Must match [llm] model in secrets.txt.",
+        help="Optional saved model; must match llm_config.json.",
     )
     parser.add_argument(
         "--run_source",

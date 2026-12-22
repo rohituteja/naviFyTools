@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from werkzeug.utils import secure_filename
 import music_processing
 import run_history
+import llm_config
 from ollama_utils import normalize_ollama_url
 
 app = Flask(__name__)
@@ -35,6 +36,7 @@ import naviDJ
 # working directory doesn't read or write unrelated config/cache files.
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SECRETS_FILE = os.path.join(APP_DIR, 'secrets.txt')
+LLM_CONFIG_FILE = llm_config.CONFIG_FILE
 
 
 def resolve_app_path(path):
@@ -65,7 +67,8 @@ def write_history(history):
 # that hold secret values. These are never sent to the browser and are only
 # overwritten on save if the submitted value is non-blank.
 SECRET_KEY_NAMES = {"openai_key", "api_key", "password", "client_secret"}
-PINNED_LLM_KEYS = {"mode", "provider", "model", "thinking_enabled", "chunk_size", "picker_max_tokens", "metadata_max_tokens", "context_length", "max_tokens"}
+# Generation defaults live in llm_config.json; these INI keys are left untouched.
+JSON_LLM_KEYS = llm_config.GENERATION_KEYS | {"mode"}
 
 
 def is_secret_key(key):
@@ -121,9 +124,6 @@ def write_secrets(config_data):
     """
     secrets = configparser.ConfigParser(interpolation=None)
     current = read_secrets()
-    pinned_provider = current.get("llm", "provider", fallback="stinkyserver")
-    pinned_mode = current.get("llm", "mode", fallback="provider").lower()
-
     # Start from the existing on-disk config.
     for section in current.sections():
         secrets.add_section(section)
@@ -137,13 +137,8 @@ def write_secrets(config_data):
         if not secrets.has_section(section):
             secrets.add_section(section)
         for key, val in fields.items():
-            pinned_endpoint = (
-                pinned_mode == "provider"
-                and section.lower() == pinned_provider.lower()
-                and key.lower() == "base"
-            )
-            if pinned_endpoint or (section.lower() == "llm" and key.lower() in PINNED_LLM_KEYS):
-                raise ValueError("Generation settings are pinned in secrets.txt; edit that file directly.")
+            if section.lower() == "llm" and key.lower() in JSON_LLM_KEYS:
+                raise ValueError("Generation defaults are saved in llm_config.json; use LLM settings.")
             val = "" if val is None else str(val)
             if is_secret_key(key) and val == "":
                 continue  # blank secret field = keep existing value
@@ -151,6 +146,14 @@ def write_secrets(config_data):
 
     with open(SECRETS_FILE, 'w') as f:
         secrets.write(f)
+
+
+def write_llm_config(config_data):
+    """Merge flat settings-form values into the JSON saved defaults."""
+    current = llm_config.load_config(LLM_CONFIG_FILE, read_secrets())
+    updated = llm_config.update_from_form(current, config_data)
+    llm_config.write_config(updated, LLM_CONFIG_FILE)
+
 
 def get_spotify_oauth():
     """Create Spotify OAuth object with current configuration."""
@@ -226,24 +229,23 @@ def check_spotify_auth():
         return {"authenticated": False, "error": str(e)}
 
 def list_providers(cfg=None):
-    """A provider is any secrets section that declares a `base` URL.
+    """List browser-safe generation providers from saved JSON."""
+    config = cfg if isinstance(cfg, dict) else llm_config.load_config(LLM_CONFIG_FILE, read_secrets())
+    return [
+        llm_config.public_provider(provider_id, provider)
+        for provider_id, provider in llm_config.provider_map(config).items()
+    ]
 
-    One shape for everything OpenAI-compatible (sglang, llama.cpp, Ollama, OpenAI).
-    2026-11-06: replaces the api_type (openai/ollama/custom) branching, which had
-    ended up routing model discovery through the Open WebUI proxy.
-    """
-    cfg = cfg or read_secrets()
-    out = []
-    for section in cfg.sections():
-        if not cfg.has_option(section, "base"):
-            continue
-        out.append({
-            "id": section,
-            "label": cfg.get(section, "label", fallback=section),
-            "base": cfg.get(section, "base"),
-            "role": cfg.get(section, "role", fallback="chat"),
-        })
-    return out
+
+def generation_models(provider_id):
+    config = llm_config.load_config(LLM_CONFIG_FILE, read_secrets())
+    providers = llm_config.provider_map(config)
+    if provider_id not in providers:
+        return {"error": f"unknown generation provider '{provider_id}'"}
+    try:
+        return llm_config.discover_models(providers[provider_id])
+    except Exception as exc:
+        return {"error": f"{provider_id}: {str(exc)[:160]}"}
 
 
 def provider_models(cfg, provider_id):
@@ -347,13 +349,55 @@ def index():
         return spotify_callback()
 
     config, secret_flags = masked_secrets()
-    return render_template('index.html', config=config, secret_flags=secret_flags, providers=list_providers(config))
+    llm = llm_config.load_config(LLM_CONFIG_FILE, read_secrets())
+    return render_template(
+        'index.html', config=config, secret_flags=secret_flags,
+        providers=list_providers(llm), provider_ids=list(llm_config.provider_map(llm)),
+        llm_defaults=llm_config.public_defaults(llm),
+    )
 
 @app.route('/update_config', methods=['POST'])
 def update_config():
-    config_data = request.json
+    data = request.json or {}
     try:
-        write_secrets(config_data)
+        llm = llm_config.load_config(LLM_CONFIG_FILE, read_secrets())
+        providers = llm_config.provider_map(llm)
+        llm_form = {}
+        submitted_llm = data.get('llm') or {}
+        generation_values = {
+            key: value for key, value in submitted_llm.items()
+            if key in llm_config.GENERATION_KEYS
+        }
+        if generation_values:
+            llm_form['llm'] = generation_values
+        ini_data = {}
+        provider_fields = {'base', 'baseUrl', 'api', 'api_key', 'apiKey'}
+        for provider_id in providers:
+            if provider_id in data and isinstance(data[provider_id], dict):
+                fields = data[provider_id]
+                generation_fields = {key: value for key, value in fields.items() if key in provider_fields}
+                if generation_fields:
+                    llm_form[provider_id] = generation_fields
+                remaining = {key: value for key, value in fields.items() if key not in provider_fields}
+                if remaining:
+                    ini_data[provider_id] = remaining
+
+        for section, fields in data.items():
+            if not isinstance(fields, dict) or section in providers:
+                continue
+            if section == 'llm':
+                fields = {
+                    key: value for key, value in fields.items()
+                    if key not in llm_config.GENERATION_KEYS and key != 'mode'
+                }
+                if not fields:
+                    continue
+            ini_data[section] = fields
+
+        if llm_form:
+            write_llm_config(llm_form)
+        if ini_data:
+            write_secrets(ini_data)
         return jsonify({"status": "success"})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)})
@@ -361,8 +405,8 @@ def update_config():
 @app.route('/run_dj', methods=['POST'])
 def run_dj():
     data = request.json or {}
-    if data.get('llm_mode') or data.get('llm_model'):
-        return jsonify({'error': 'Generation provider/model are pinned in secrets.txt'}), 400
+    if data.get('llm_mode') or data.get('llm_model') or data.get('llm_provider'):
+        return jsonify({'error': 'Generation provider/model use saved llm_config.json defaults'}), 400
     queue = Queue()
     task_id = f"dj_{time.time()}"
     output_queues[task_id] = queue
@@ -372,6 +416,9 @@ def run_dj():
         process = None
         try:
             secrets = read_secrets()
+            llm_defaults = llm_config.public_defaults(
+                llm_config.load_config(LLM_CONFIG_FILE, secrets)
+            )
             args = [sys.executable, '-u', os.path.join(os.path.dirname(__file__), 'naviDJ.py')]
             if data.get('playlist_name'):
                 args += ['--playlist_name', str(data.get('playlist_name'))]
@@ -381,9 +428,8 @@ def run_dj():
                 args += ['--min_songs', str(data.get('min_songs'))]
             args += ['--run_source', 'web', '--run_id', task_id]
 
-            # Use chunk_size from config; browser cannot override generation settings.
-            chunk_size = secrets.get('llm', 'chunk_size', fallback='200')
-            args += ['--chunk_size', str(chunk_size)]
+            # Use saved chunk size; browser cannot override generation settings.
+            args += ['--chunk_size', str(llm_defaults['chunk_size'])]
 
             try:
                 process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -394,8 +440,9 @@ def run_dj():
                     'timestamp': datetime.now(timezone.utc).isoformat(),
                     'prompt': str(data.get('prompt', '')),
                     'playlist_name': str(data.get('playlist_name', '')),
-                    'llm_mode': str(secrets.get('llm', 'mode', fallback='')),
-                    'llm_model': str(secrets.get('llm', 'model', fallback='')),
+                    'llm_mode': 'provider',
+                    'llm_provider': str(llm_defaults['provider']),
+                    'llm_model': str(llm_defaults['model']),
                     'min_songs': str(data.get('min_songs', '')),
                     'track_count': 0,
                     'tracks': [],
@@ -439,8 +486,9 @@ def run_dj():
                 'timestamp': datetime.now(timezone.utc).isoformat(),
                 'prompt': str(data.get('prompt', '')),
                 'playlist_name': (playlist or {}).get('playlist_name') or str(data.get('playlist_name', '')),
-                'llm_mode': str(secrets.get('llm', 'mode', fallback='')),
-                'llm_model': str(secrets.get('llm', 'model', fallback='')),
+                'llm_mode': 'provider',
+                'llm_provider': str(llm_defaults['provider']),
+                'llm_model': str(llm_defaults['model']),
                 'min_songs': str(data.get('min_songs', '')),
                 'track_count': len(tracks),
                 'tracks': tracks,
@@ -650,10 +698,16 @@ def stream(task_id):
 
 @app.route('/get_models/<api_type>')
 def get_models(api_type):
-    """Get available models for the specified API type."""
+    """Discover models from a saved generation provider."""
     secrets = read_secrets()
+    try:
+        llm = llm_config.load_config(LLM_CONFIG_FILE, secrets)
+        if api_type in llm_config.provider_map(llm):
+            return jsonify(generation_models(api_type))
+    except Exception as e:
+        return jsonify({"error": str(e)})
 
-    # 2026-11-06: anything that is not a legacy api_type is a provider id.
+    # Legacy INI providers remain available to embedding/older clients.
     if api_type not in ("openai", "ollama", "custom"):
         return jsonify(provider_models(secrets, api_type))
 
@@ -673,7 +727,7 @@ def get_models(api_type):
 
 @app.route('/get_providers')
 def get_providers():
-    """List configured providers (any secrets section with a `base` URL)."""
+    """List saved generation providers without credentials."""
     return jsonify(list_providers())
 
 
@@ -851,6 +905,20 @@ def get_config():
     result = {}
     for section in config.sections():
         result[section] = dict(config[section])
+    try:
+        llm = llm_config.load_config(LLM_CONFIG_FILE, read_secrets())
+        defaults = llm_config.public_defaults(llm)
+        result.setdefault("llm", {}).update({
+            "provider": defaults["provider"],
+            "model": defaults["model"],
+            "chunk_size": str(defaults["chunk_size"]),
+            "thinking_enabled": "on" if defaults["thinking_enabled"] else "off",
+            "picker_max_tokens": str(defaults["picker_max_tokens"]),
+            "metadata_max_tokens": str(defaults["metadata_max_tokens"]),
+        })
+        result["_llm_providers"] = list_providers(llm)
+    except Exception as e:
+        result["_llm_error"] = str(e)
     result["_secrets_set"] = secret_flags
     return jsonify(result)
 

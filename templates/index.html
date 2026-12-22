@@ -40,17 +40,17 @@
                             <h5>LLM Configuration</h5>
                             <div class="row">
                                 <div class="col-md-4 mb-3">
-                                    <label class="form-label">LLM Mode</label>
-                                    <select class="form-control" id="llmModeSelect" name="llm.provider" disabled>
+                                    <label class="form-label">Generation Provider</label>
+                                    <select class="form-control" id="llmModeSelect" name="llm.provider">
                                         {% for p in providers %}
-                                        <option value="{{ p.id }}" {% if config.get('llm','provider',fallback='')==p.id %}selected{% endif %}>{{ p.label }}{% if p.role == 'embedding' %} (embedding){% endif %}</option>
+                                        <option value="{{ p.id }}" {% if llm_defaults.provider==p.id %}selected{% endif %}>{{ p.label }}</option>
                                         {% endfor %}
                                     </select>
                                 </div>
                                 <div class="col-md-4 mb-3">
                                     <label class="form-label">LLM Model</label>
-                                    <select class="form-control" id="llmModelSelect" name="llm.model" disabled>
-                                        <option value="">Loading models...</option>
+                                    <select class="form-control" id="llmModelSelect" name="llm.model">
+                                        <option value="{{ llm_defaults.model }}" selected>{{ llm_defaults.model or 'Select a model' }}</option>
                                     </select>
                                 </div>
                                 <div class="col-md-4 mb-3" id="embeddingModelContainer" style="display: none;">
@@ -63,12 +63,12 @@
                                         usage.</small>
                                 </div>
                             </div>
-                            <small class="form-text text-muted d-block mb-3">naviDJ generation is pinned in <code>secrets.txt</code>. Edit <code>[llm]</code> there to change provider, model, thinking, batch, or token limits; embedding model stays editable here.</small>
+                            <small class="form-text text-muted d-block mb-3">Generation provider, model, endpoint, thinking, and batch settings are saved defaults in <code>llm_config.json</code>. Runs use those defaults; embedding settings remain in <code>secrets.txt</code>.</small>
                             <div class="row">
                                 <div class="col-md-12 mb-3">
                                     <label class="form-label">Batch Size (Songs per Chunk)</label>
-                                    <input type="number" class="form-control" name="llm.chunk_size" disabled
-                                        value="{{ config.get('llm', 'chunk_size', fallback='200') }}" data-section="llm"
+                                    <input type="number" class="form-control" name="llm.chunk_size"
+                                        value="{{ llm_defaults.chunk_size }}" data-section="llm"
                                         data-key="chunk_size" placeholder="200" min="10" max="1000">
                                     <small class="form-text text-muted">Number of songs to process at once during
                                         playlist generation. Lower values reduce token usage but may be slower. Default:
@@ -78,37 +78,43 @@
                             <div class="row mt-2">
                                 <div class="col-md-12">
                                     <div class="form-check form-switch d-flex align-items-center">
-                                        <input class="form-check-input" type="checkbox" role="switch" id="thinkingToggle" disabled
+                                        <input type="hidden" name="llm.thinking_enabled" value="off">
+                                        <input class="form-check-input" type="checkbox" role="switch" id="thinkingToggle"
                                             name="llm.thinking_enabled" value="on" data-section="llm"
-                                            data-key="thinking_enabled">
+                                            data-key="thinking_enabled" {% if llm_defaults.thinking_enabled %}checked{% endif %}>
                                         <label class="form-check-label ms-3 mb-0" for="thinkingToggle">Enable Thinking</label>
                                         <small class="form-text text-muted d-block mt-1">When enabled, the model will
-                                            use its internal reasoning capability (Ollama/Open WebUI only). OpenAI models
-                                            are unaffected.</small>
+                                            use its internal reasoning capability where the configured provider supports it.
+                                            Compatible providers receive the existing chat-template flag; native Ollama uses
+                                            its native think option.</small>
                                     </div>
                                 </div>
                             </div>
                         </div>
 
-                        <!-- API Configuration Sections -->
-                        <div id="openaiConfig" class="config-section mb-2" style="display: none;">
-                            <h5>OpenAI Configuration</h5>
-                            <div class="mb-3">
-                                <label class="form-label">OpenAI API Key</label>
-                                <input type="password" class="form-control" name="openai.openai_key"
-                                    data-section="openai" data-key="openai_key"
-                                    placeholder="{% if secret_flags.get('openai.openai_key') %}•••••••• (leave blank to keep current key){% else %}enter your OpenAI API key{% endif %}">
+                        <!-- Editable generation-provider endpoints -->
+                        <div id="providerConfigs">
+                            {% for p in providers %}
+                            <div class="config-section mb-2" data-provider-config="{{ p.id }}" style="display: none;">
+                                <h5>{{ p.label }} generation endpoint</h5>
+                                <div class="mb-3">
+                                    <label class="form-label">Base URL</label>
+                                    <input type="text" class="form-control" name="{{ p.id }}.base" value="{{ p.base }}">
+                                </div>
+                                <div class="mb-3">
+                                    <label class="form-label">API</label>
+                                    <select class="form-control" name="{{ p.id }}.api">
+                                        <option value="openai-completions" {% if p.api == 'openai-completions' %}selected{% endif %}>OpenAI-compatible</option>
+                                        <option value="ollama" {% if p.api == 'ollama' %}selected{% endif %}>Ollama native</option>
+                                    </select>
+                                </div>
+                                <div class="mb-3">
+                                    <label class="form-label">API Key</label>
+                                    <input type="password" class="form-control" name="{{ p.id }}.api_key"
+                                        placeholder="{% if p.api_key_set %}•••••••• (leave blank to keep current key){% else %}enter API key{% endif %}">
+                                </div>
                             </div>
-                        </div>
-
-                        <div id="ollamaConfig" class="config-section mb-2" style="display: none;">
-                            <h5>Provider configuration</h5>
-                            <p class="text-muted">Providers are the sections below that declare a <code>BASE</code>
-                                url (stinkyserver, stinkyserver-nano, stinkyembed, ollama, openai). Add a section to
-                                add a provider. naviDJ uses the <code>[llm]</code> defaults unless a run overrides them.</p>
-                        </div>
-
-                        <div id="customConfig" class="config-section mb-2" style="display: none;"></div>
+                            {% endfor %}
                         </div>
 
                         <!-- Music library, lyrics, and Rockbox export -->
@@ -150,10 +156,8 @@
                         </div>
 
                         <!-- Other Configuration Sections -->
-                        {% set pinned_provider = config.get('llm', 'provider', fallback='stinkyserver') %}
-                        {% set pinned_mode = config.get('llm', 'mode', fallback='provider') %}
                         {% for section in config.sections() %}
-                        {% if section not in ['llm', 'openai', 'ollama', 'custom', 'music_directory', 'lyrics', 'rockbox'] %}
+                        {% if section not in ['llm', 'openai', 'ollama', 'custom', 'music_directory', 'lyrics', 'rockbox'] and section not in provider_ids %}
                         <div class="config-section mb-2">
                             <h5>{{ section }}</h5>
                             {% for key, value in config[section].items() %}
@@ -166,8 +170,7 @@
                                     placeholder="{% if secret_flags[full_key] %}•••••••• (leave blank to keep current value){% else %}not set{% endif %}">
                                 {% else %}
                                 <input type="text" class="form-control" name="{{ full_key }}"
-                                    value="{{ value }}" data-section="{{ section }}" data-key="{{ key }}"
-                                    {% if pinned_mode == 'provider' and section == pinned_provider and key == 'base' %}disabled{% endif %}>
+                                    value="{{ value }}" data-section="{{ section }}" data-key="{{ key }}">
                                 {% endif %}
                             </div>
                             {% endfor %}

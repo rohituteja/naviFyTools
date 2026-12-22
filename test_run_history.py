@@ -112,10 +112,13 @@ class RunHistoryTests(unittest.TestCase):
             with patch.object(app, "Thread", InlineThread), \
                     patch.object(app.subprocess, "Popen", return_value=process) as popen, \
                     patch.object(app, "read_secrets", return_value=secrets), \
+                    patch.object(app, "LLM_CONFIG_FILE", str(Path(tmp) / "missing-llm.json")), \
                     patch.object(app, "HISTORY_FILE", path):
                 client = app.app.test_client()
                 rejected = client.post("/run_dj", json={"llm_model": "other"})
                 self.assertEqual(rejected.status_code, 400)
+                rejected_provider = client.post("/run_dj", json={"llm_provider": "ollama"})
+                self.assertEqual(rejected_provider.status_code, 400)
                 popen.assert_not_called()
                 started = client.post("/run_dj", json={
                     "playlist_name": "web mix", "prompt": "vibe", "min_songs": "1",
@@ -125,6 +128,8 @@ class RunHistoryTests(unittest.TestCase):
             entries = run_history.read(path)
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["source"], "web")
+            self.assertEqual(entries[0]["llm_mode"], "provider")
+            self.assertEqual(entries[0]["llm_provider"], "stinkyserver")
             self.assertEqual(entries[0]["tracks"][0]["id"], "song-1")
             args = popen.call_args.args[0]
             self.assertIn("--run_source", args)
@@ -143,7 +148,9 @@ class GenerationPinTests(unittest.TestCase):
             "stinkyserver": {"base": "http://127.0.0.1:3530/v1"},
             "stinkyembed": {"base": "http://127.0.0.1:3537/v1"},
         })
-        with patch.object(naviDJ, "secrets", config), \
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(naviDJ, "secrets", config), \
+                patch.object(naviDJ, "LLM_CONFIG_FILE", str(Path(tmp) / "missing.json")), \
                 patch.object(config, "read", return_value=[]), \
                 patch.object(naviDJ, "OpenAI"), patch.object(naviDJ, "EmbeddingManager"):
             with self.assertRaises(ValueError):
@@ -199,23 +206,50 @@ class GenerationPinTests(unittest.TestCase):
         self.assertIn("never repeat a number", messages[0]["content"])
         self.assertEqual(chat.call_args.kwargs["max_tokens"], naviDJ.PICKER_MAX_TOKENS)
 
-    def test_web_config_cannot_change_generation_pin(self):
+    def test_web_config_saves_json_defaults_and_ini_embeddings(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "secrets.txt"
-            path.write_text(
+            secrets_path = Path(tmp) / "secrets.txt"
+            secrets_path.write_text(
                 "[llm]\nmode=provider\nprovider=stinkyserver\n"
                 "model=qwen4-35b-a3b\nembedding_model=old\n"
+                "embedding_provider=stinkyembed\n"
+                "[stinkyserver]\nbase=http://old.invalid/v1\napi_key=old\n"
+                "[ollama]\nbase=http://old-ollama.invalid\napi_key=keep\n"
+                "[stinkyembed]\nbase=http://embed.invalid/v1\napi_key=embed\n"
             )
-            with patch.object(app, "SECRETS_FILE", str(path)):
-                with self.assertRaises(ValueError):
-                    app.write_secrets({"llm": {"model": "other"}})
-                with self.assertRaises(ValueError):
-                    app.write_secrets({"stinkyserver": {"base": "https://cloud.invalid/v1"}})
-                app.write_secrets({"llm": {"embedding_model": "new"}})
+            llm_path = Path(tmp) / "llm_config.json"
+            llm_path.write_text(json.dumps({
+                "models": {"providers": {
+                    "stinkyserver": {"baseUrl": "http://old.invalid/v1", "api": "openai-completions", "apiKey": "old"},
+                    "ollama": {"baseUrl": "http://old-ollama.invalid", "api": "ollama", "apiKey": "keep"},
+                }},
+                "agents": {"defaults": {"model": {"primary": "stinkyserver/qwen4-35b-a3b"}}},
+                "naviDJ": {"chunk_size": 200, "thinking_enabled": False},
+            }))
+            with patch.object(app, "SECRETS_FILE", str(secrets_path)), \
+                    patch.object(app, "LLM_CONFIG_FILE", str(llm_path)):
+                response = app.app.test_client().post("/update_config", json={
+                    "llm": {
+                        "provider": "ollama", "model": "llama3", "chunk_size": "123",
+                        "thinking_enabled": "on", "embedding_model": "new",
+                    },
+                    "ollama": {
+                        "base": "http://new-ollama.invalid", "api": "ollama", "api_key": "",
+                        "embedding_model": "ollama-embed",
+                    },
+                })
+                self.assertEqual(response.get_json()["status"], "success")
+            saved = json.loads(llm_path.read_text())
+            self.assertEqual(saved["agents"]["defaults"]["model"]["primary"], "ollama/llama3")
+            self.assertEqual(saved["models"]["providers"]["ollama"]["baseUrl"], "http://new-ollama.invalid")
+            self.assertEqual(saved["models"]["providers"]["ollama"]["apiKey"], "keep")
+            self.assertEqual(saved["naviDJ"]["chunk_size"], 123)
+            self.assertTrue(saved["naviDJ"]["thinking_enabled"])
             config = configparser.ConfigParser(interpolation=None)
-            config.read(path)
+            config.read(secrets_path)
             self.assertEqual(config.get("llm", "model"), "qwen4-35b-a3b")
             self.assertEqual(config.get("llm", "embedding_model"), "new")
+            self.assertEqual(config.get("ollama", "embedding_model"), "ollama-embed")
 
 
 if __name__ == "__main__":

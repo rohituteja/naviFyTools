@@ -73,21 +73,21 @@ function settingsPage(models) {
     };
 }
 
-test('embedding settings save while generation model stays pinned', async () => {
+test('generation model and embedding settings save as defaults', async () => {
     const page = settingsPage(url => url.includes('embedding') ? ['saved-embed'] : ['saved-chat']);
     await page.initialize();
     assert.equal(page.elements.llmModelSelect.value, 'saved-chat');
-    assert.equal(page.elements.llmModelSelect.disabled, true);
+    assert.equal(page.elements.llmModelSelect.disabled, false);
     assert.equal(page.elements.embeddingModelSelect.value, 'saved-embed');
-    assert.deepEqual(await page.save(), { llm: { embedding_model: 'saved-embed' } });
+    assert.deepEqual(await page.save(), { llm: { model: 'saved-chat', embedding_model: 'saved-embed' } });
 });
 
-test('generation pin remains visible without model discovery', async () => {
+test('saved generation model remains selected when discovery omits it', async () => {
     const page = settingsPage(() => ['saved-chat-new', 'saved-embed-new']);
     await page.initialize();
     assert.equal(page.elements.llmModelSelect.value, 'saved-chat');
-    assert.equal(page.elements.llmModelSelect.disabled, true);
-    assert.deepEqual(await page.save(), { llm: { embedding_model: 'saved-embed' } });
+    assert.equal(page.elements.llmModelSelect.disabled, false);
+    assert.deepEqual(await page.save(), { llm: { model: 'saved-chat', embedding_model: 'saved-embed' } });
 });
 
 test('failed or empty discovery omits model fields from settings submissions', async () => {
@@ -99,6 +99,7 @@ test('failed or empty discovery omits model fields from settings submissions', a
         const page = settingsPage(models);
         await page.initialize();
         assert.equal(page.elements.llmModelSelect.disabled, true);
+        assert.equal(page.elements.llmModelSelect.value, 'saved-chat');
         assert.equal(page.elements.embeddingModelSelect.disabled, true);
         assert.deepEqual(await page.save(), {});
     }

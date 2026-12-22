@@ -458,7 +458,7 @@ def test_llm_not_found_raises_config_error():
             raise AssertionError("expected LLMConfigError")
 
 
-def test_cli_accepts_all_supported_modes():
+def test_cli_help_accepts_legacy_mode_alias():
     script = os.path.join(os.path.dirname(__file__), "naviDJ.py")
     for mode in ("provider", "custom", "openai", "ollama"):
         # Help exits before configuring clients or touching real services.
@@ -565,7 +565,7 @@ if __name__ == "__main__":
         test_generated_playlists_are_not_context,
         test_embedding_failure_returns_no_matches_and_cache_survives_growth,
         test_llm_not_found_raises_config_error,
-        test_cli_accepts_all_supported_modes,
+        test_cli_help_accepts_legacy_mode_alias,
         test_library_stream_reports_nonzero_exit,
         test_spotify_cache_paths_match_from_another_directory,
     ]:

@@ -3,7 +3,7 @@
 A set of utilities for syncing playlists between Subsonic/Navidrome and Spotify and an AI powered DJ script to use with your music server to generate playlists as you please.
 
 ## Features
-- **naviDJ.py**: AI-powered playlist generator for Subsonic/Navidrome. Generation uses the provider/model pinned in `[llm]`; default is local Qwen4 through the stinkyserver router.
+- **naviDJ.py**: AI-powered playlist generator for Subsonic/Navidrome. Generation uses saved `provider/model` defaults in `llm_config.json`; default is local Qwen4 through the stinkyserver router.
     - **Semantic Optimization**: Uses embedding-based similarity search to pre-filter your library, reducing token usage by 80-90% and speeding up generation.
     - **Chunked Generation**: Processes large song lists in configurable batches to handle context window limits and improve accuracy.
     - **Stratified Pool Selection**: Songs are tiered by metadata score (high/medium/low) and sampled proportionally for balanced playlists.
@@ -15,9 +15,9 @@ A set of utilities for syncing playlists between Subsonic/Navidrome and Spotify 
 - **export_rockbox.py**: Separate manual Opus VBR128 export for the Windows/Rockbox library.
 - **Web App**: Modern web interface with configuration management, Spotify login, run history, web-only feedback, and real-time output.
 
-**Note on Open WebUI**: This project fully supports Open WebUI! You can use it as a robust proxy for Ollama by selecting "ollama" mode and pointing the URL to your Open WebUI instance. This allows you to leverage Open WebUI's features like custom context lengths and model management while using naviDJ. Open WebUI 0.9.x requires a `chat_id` on external chat API calls; naviDJ sends this automatically.
+**Note on Open WebUI**: You can use Open WebUI as a proxy for Ollama by selecting the `ollama` JSON provider and pointing its URL to Open WebUI. Native Ollama uses `/api/chat` and `/api/tags`; compatible providers use chat completions and `/models`, with discovery fallback for Open WebUI. The Open WebUI 0.9.x `chat_id` workaround remains for compatible providers.
 
-**Generation pin**: Browser/API run overrides cannot change provider or model. Edit `[llm]` in `secrets.txt` to retune; embedding settings remain editable in the UI. `THINKING_ENABLED = off` is sent as top-level `chat_template_kwargs.enable_thinking=false`.
+**Generation defaults**: Browser/API run overrides cannot change provider or model. Edit saved defaults in the web UI or `llm_config.json`; embedding settings remain editable in `secrets.txt`. Compatible providers receive `chat_template_kwargs.enable_thinking`; native Ollama receives `think`.
 
 ## Web App (Flask UI)
 
@@ -29,7 +29,7 @@ A simple web interface is now available for managing your naviFy tools!
   ```
 - Open your browser to [http://localhost:5000](http://localhost:5000)
 - Features:
-  - Edit your `secrets.txt` configuration from the web UI
+  - Edit `secrets.txt` and saved `llm_config.json` generation defaults from the web UI
   - Run the AI DJ (naviDJ.py) and Library Porter (portLibrary.py) from your browser
   - View real-time output from scripts in the browser
   - History keeps every run in `playlist_history.json`, with web/manual, CLI, Daily Mix cron, and auto source tags; feedback is saved only through this web UI
@@ -37,12 +37,12 @@ A simple web interface is now available for managing your naviFy tools!
 
 **Features:**
 - **Spotify OAuth Integration**: Built-in Spotify authentication with token caching and refresh.
-- **Configuration Management**: Edit your `secrets.txt` from the web UI.
-- **Model Picker**: Choose models for OpenAI/Ollama/Custom providers from a dropdown.
+- **Configuration Management**: Edit `secrets.txt` and `llm_config.json` from the web UI.
+- **Model Picker**: Discover models from saved stinkyserver and Ollama providers; saved models remain selectable if discovery fails.
 - **Script Execution**: Run the AI DJ (`naviDJ.py`) and Library Porter (`portLibrary.py`) from your browser.
 - **Real-time Output**: View live logs for long-running jobs in the browser.
 - **Playlist Chooser**: When importing playlists from Spotify, select from your owned playlists in the UI.
-- You must have a valid `secrets.txt` file set up before using the web app.
+- You must have a valid `secrets.txt` file set up before using the web app. `llm_config.example.json` is the generation-provider template; existing INI generation settings are converted on the first LLM settings save.
 
 > **Heads up:**
 > You can serve this Flask app and, using tools like [Tailscale](https://tailscale.com/), make it accessible over HTTPS. This enables installable PWA (Progressive Web App) features on mobile and desktop browsers.
@@ -81,21 +81,14 @@ SOURCE_DIR =
 OUTPUT_DIR =
 
 [llm]
-MODE = provider
-# Names of the sections supplying chat and embeddings
-PROVIDER = inference
-MODEL = llama3.2
-EMBEDDING_PROVIDER = inference
-EMBEDDING_MODEL = nomic-embed-text
-# Number of songs to process at once. Lower values reduce token usage but may be slower.
-# Default: 500
-CHUNK_SIZE = 500
+# Embeddings stay independent from generation providers.
+EMBEDDING_PROVIDER = stinkyembed
+EMBEDDING_MODEL = stinkyembed
 
-[inference]
-# OpenAI-compatible base URL, including /v1 where required.
-# This example uses local Ollama; pull the models above before running.
-BASE = http://localhost:11434/v1
+[stinkyembed]
+BASE = http://127.0.0.1:3537/v1
 API_KEY = local
+ROLE = embedding
 
 [subsonic]
 BASE_URL = <your-subsonic-url>
@@ -113,16 +106,20 @@ CACHE_PATH = .cache-spotify
 SCOPE = user-read-private user-read-playback-state user-library-read user-library-modify playlist-read-private playlist-modify-public playlist-modify-private
 ```
 
-An example file for you to use and rename has also been provided.
-Provider sections can point to Ollama, llama.cpp, sglang, OpenAI, or another
-OpenAI-compatible service. For OpenAI, use `BASE = https://api.openai.com/v1`,
-your real `API_KEY`, and OpenAI chat/embedding model names. Chat and embeddings
-may use different provider sections. Model discovery uses `{BASE}/models`.
+4. **Create generation defaults:** copy `llm_config.example.json` to `llm_config.json`
+   and edit its `models.providers` entries and `agents.defaults.model.primary`
+   (`provider/model`). The example wires only `stinkyserver` (OpenAI-compatible)
+   and `ollama` (native Ollama). `naviDJ` stores chunk, thinking, picker, and
+   metadata defaults alongside them. The file is ignored because it contains
+   provider credentials. Existing INI generation values are used only as a
+   compatibility fallback and are migrated on the first LLM settings save.
 
-Legacy CLI modes `openai`, `ollama`, and `custom` remain supported with their
-existing configuration keys. The web settings use the provider format above.
-Relative Spotify `CACHE_PATH` values resolve against the repository directory
-in both the web app and Library Porter; absolute paths are kept unchanged.
+   Compatible providers discover models at `GET {baseUrl}/models`; native Ollama
+   uses `GET {baseUrl}/api/tags` (with compatible `/models` fallback for Open
+   WebUI). Discovery never changes the saved provider or model. Embedding
+   provider settings remain in `secrets.txt`, so `stinkyembed` is not a generation
+   provider. Relative Spotify `CACHE_PATH` values resolve against the repository
+   directory in both the web app and Library Porter; absolute paths are kept unchanged.
 
 - **Get your API keys:**
   - [OpenAI API key](https://platform.openai.com/account/api-keys)
@@ -174,7 +171,7 @@ When using Ollama or OpenAI, you can configure an `EMBEDDING_MODEL` to significa
 - **Cost Efficient**: Drops token usage by up to 90% while maintaining identical playlist quality.
 - **Batch Processing**: Automatically uses batch API calls for local caches to speed up initial library indexing.
 
-**Setup for Ollama (provider mode):**
+**Setup for Ollama embeddings:**
 1. Pull an embedding model:
    ```bash
    ollama pull nomic-embed-text
@@ -182,7 +179,7 @@ When using Ollama or OpenAI, you can configure an `EMBEDDING_MODEL` to significa
 2. Set `EMBEDDING_MODEL = nomic-embed-text` in `[llm]` and point
    `EMBEDDING_PROVIDER` to your Ollama provider section.
 
-**Setup for OpenAI (provider mode):**
+**Setup for OpenAI-compatible embeddings:**
 1. Set `EMBEDDING_MODEL = text-embedding-3-small` in `[llm]` and point
    `EMBEDDING_PROVIDER` to your OpenAI provider section.
 
@@ -196,7 +193,7 @@ Embeddings are cached locally (e.g., `embeddings_cache_nomic-embed-text.pkl`) to
 ### Web App (Recommended)
 1. **Start the web app:** `python app.py`
 2. **Open browser** to [http://localhost:5000](http://localhost:5000)
-3. **Configure Settings**: Use the configuration tab to manage your `secrets.txt` easily.
+3. **Configure Settings**: Use the configuration tab to manage `secrets.txt` and saved `llm_config.json` defaults.
 
 ### Command Line Usage
 
@@ -212,8 +209,8 @@ server playlist with the same name. Use a new name to preserve an existing mix.
   - `--playlist_name`: Name of the playlist (default: naviDJ).
   - `--prompt`: The vibe description (required if not interactive).
   - `--min_songs`: Target number of songs (default: 35).
-  - `--chunk_size`: Songs per batch (default from `[llm] CHUNK_SIZE`, fallback 200).
-  - `--llm_mode` / `--llm_model`: Optional compatibility arguments; values must match `[llm]`, otherwise run is rejected.
+  - `--chunk_size`: Songs per batch (default from saved `llm_config.json`, fallback 200).
+  - `--llm_provider` / `--llm_model`: Optional confirmation arguments; values must match saved JSON defaults, otherwise run is rejected. `--llm_mode` remains an alias for `--llm_provider`.
   - `--run_source`: History tag `cli`, `cron`, or `auto` (web app passes `web`). Daily Mix CLI runs default to `cron`.
 
 #### portLibrary.py
