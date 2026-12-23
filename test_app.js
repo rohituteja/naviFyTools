@@ -157,6 +157,7 @@ test('self improvement overview renders latest run summary', () => {
         diff: { added: 1, updated: 2, retired: 0 },
     };
     const html = vm.runInContext(`selfImprovementOverviewHtml(${JSON.stringify(overview)})`, page.context);
+    assert.match(html, /self-improvement-overview/);
     assert.match(html, /last self-improvement/);
     assert.match(html, /provider\/model/);
     assert.match(html, /guidance v3/);

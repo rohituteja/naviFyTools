@@ -519,11 +519,8 @@ function handleScriptExecution(formId, outputId, endpoint) {
         const form = e.target;
         const submitBtn = form.querySelector('button[type="submit"]');
         const outputDiv = document.getElementById(outputId);
-        outputDiv.innerHTML = '';
-        // Show output only when script is run
-        outputDiv.classList.remove('d-none');
 
-        // Check Spotify authentication for library porter
+        // Check Spotify authentication for library porter before clearing previous output
         if (formId === 'libraryForm') {
             if (!spotifyAuthStatus || !spotifyAuthStatus.authenticated) {
                 const shouldContinue = confirm('You are not authenticated with Spotify. The library porter may not work correctly. Do you want to continue anyway?');
@@ -532,6 +529,10 @@ function handleScriptExecution(formId, outputId, endpoint) {
                 }
             }
         }
+
+        outputDiv.innerHTML = '';
+        // Show output only when script is run
+        outputDiv.classList.remove('d-none');
 
         const formData = new FormData(form);
         const data = {};
@@ -865,7 +866,9 @@ document.getElementById('spotifyLogoutBtn')?.addEventListener('click', async fun
         const result = await response.json();
         
         if (result.status === 'success') {
+            playlistsLoaded = false;
             await checkSpotifyAuth();
+            await maybeLoadOwnedPlaylists();
         } else {
             alert('Error logging out: ' + (result.error || 'Unknown error'));
         }
@@ -996,28 +999,30 @@ function renderHistoryEntry(entry) {
 }
 
 function selfImprovementOverviewHtml(overview) {
+    let content;
     if (!overview || overview.status === 'no_runs') {
-        return '<div class="history-meta">no self-improvement runs recorded yet.</div>';
+        content = '<div class="history-meta">no self-improvement runs recorded yet.</div>';
+    } else if (overview.status === 'error') {
+        content = `<div class="log-error">${escapeHtml(overview.error || 'could not load self-improvement overview')}</div>`;
+    } else {
+        const thinking = overview.thinking || {};
+        const guidance = overview.guidance || {};
+        const diff = overview.diff || {};
+        const when = overview.run_at ? new Date(overview.run_at).toLocaleString() : 'unknown time';
+        const hash = guidance.hash ? String(guidance.hash).slice(0, 12) : '';
+        const status = String(overview.status || 'unknown').replace(/_/g, ' ');
+        const parts = [
+            escapeHtml(status),
+            escapeHtml(when),
+            escapeHtml(overview.model || ''),
+            `thinking ${escapeHtml(thinking.requested || '')}`,
+            `${escapeHtml(overview.feedback_count || 0)} feedback`,
+            `guidance v${escapeHtml(guidance.version || 0)}${hash ? ' · ' + escapeHtml(hash) : ''}`,
+            `+${escapeHtml(diff.added || 0)} ~${escapeHtml(diff.updated || 0)} -${escapeHtml(diff.retired || 0)}`,
+        ];
+        content = `<div class="history-meta">${parts.join(' · ')}</div>`;
     }
-    if (overview.status === 'error') {
-        return `<div class="log-error">${escapeHtml(overview.error || 'could not load self-improvement overview')}</div>`;
-    }
-    const thinking = overview.thinking || {};
-    const guidance = overview.guidance || {};
-    const diff = overview.diff || {};
-    const when = overview.run_at ? new Date(overview.run_at).toLocaleString() : 'unknown time';
-    const hash = guidance.hash ? String(guidance.hash).slice(0, 12) : '';
-    const status = String(overview.status || 'unknown').replace(/_/g, ' ');
-    const parts = [
-        `<b>last self-improvement:</b> ${escapeHtml(status)}`,
-        escapeHtml(when),
-        escapeHtml(overview.model || ''),
-        `thinking ${escapeHtml(thinking.requested || '')}`,
-        `${escapeHtml(overview.feedback_count || 0)} feedback`,
-        `guidance v${escapeHtml(guidance.version || 0)}${hash ? ' · ' + escapeHtml(hash) : ''}`,
-        `+${escapeHtml(diff.added || 0)} ~${escapeHtml(diff.updated || 0)} -${escapeHtml(diff.retired || 0)}`,
-    ];
-    return `<div class="history-meta self-improvement-overview">${parts.join(' · ')}</div>`;
+    return `<div class="self-improvement-overview"><div class="self-improvement-title">last self-improvement</div>${content}</div>`;
 }
 
 async function loadSelfImprovementOverview() {

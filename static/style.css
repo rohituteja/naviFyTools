@@ -407,6 +407,19 @@ h1, h5, .card-header, .nav-link.active {
 }
 
 /* history tab */
+.self-improvement-overview {
+    background: #181824;
+    border: 1px solid #3a3a5a;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 16px;
+}
+.self-improvement-title {
+    color: #43e97b;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    margin-bottom: 4px;
+}
 .history-entry {
     margin-bottom: 16px;
 }

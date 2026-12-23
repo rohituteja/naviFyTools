@@ -40,7 +40,7 @@
                             <h5>LLM Configuration</h5>
                             <div class="row">
                                 <div class="col-md-4 mb-3">
-                                    <label class="form-label">Generation Provider</label>
+                                    <label class="form-label" for="llmModeSelect">Generation Provider</label>
                                     <select class="form-control" id="llmModeSelect" name="llm.provider">
                                         {% for p in providers %}
                                         <option value="{{ p.id }}" {% if llm_defaults.provider==p.id %}selected{% endif %}>{{ p.label }}</option>
@@ -48,13 +48,13 @@
                                     </select>
                                 </div>
                                 <div class="col-md-4 mb-3">
-                                    <label class="form-label">LLM Model</label>
+                                    <label class="form-label" for="llmModelSelect">LLM Model</label>
                                     <select class="form-control" id="llmModelSelect" name="llm.model">
                                         <option value="{{ llm_defaults.model }}" selected>{{ llm_defaults.model or 'Select a model' }}</option>
                                     </select>
                                 </div>
                                 <div class="col-md-4 mb-3" id="embeddingModelContainer" style="display: none;">
-                                    <label class="form-label">Embedding Model</label>
+                                    <label class="form-label" for="embeddingModelSelect">Embedding Model</label>
                                     <select class="form-control" id="embeddingModelSelect" name="" disabled>
                                         <option value="">Loading models...</option>
                                     </select>
@@ -66,8 +66,8 @@
                             <small class="form-text text-muted d-block mb-3">Generation provider, model, endpoint, thinking, and batch settings are saved defaults in <code>llm_config.json</code>. Runs use those defaults; embedding settings remain in <code>secrets.txt</code>.</small>
                             <div class="row">
                                 <div class="col-md-12 mb-3">
-                                    <label class="form-label">Batch Size (Songs per Chunk)</label>
-                                    <input type="number" class="form-control" name="llm.chunk_size"
+                                    <label class="form-label" for="llmChunkSize">Batch Size (Songs per Chunk)</label>
+                                    <input type="number" class="form-control" id="llmChunkSize" name="llm.chunk_size"
                                         value="{{ llm_defaults.chunk_size }}" data-section="llm"
                                         data-key="chunk_size" placeholder="200" min="10" max="1000">
                                     <small class="form-text text-muted">Number of songs to process at once during
@@ -136,19 +136,19 @@
                             <div class="config-section mb-2" data-provider-config="{{ p.id }}" style="display: none;">
                                 <h5>{{ p.label }} generation endpoint</h5>
                                 <div class="mb-3">
-                                    <label class="form-label">Base URL</label>
-                                    <input type="text" class="form-control" name="{{ p.id }}.base" value="{{ p.base }}">
+                                    <label class="form-label" for="provider-{{ p.id }}-base">Base URL</label>
+                                    <input type="text" class="form-control" id="provider-{{ p.id }}-base" name="{{ p.id }}.base" value="{{ p.base }}">
                                 </div>
                                 <div class="mb-3">
-                                    <label class="form-label">API</label>
-                                    <select class="form-control" name="{{ p.id }}.api">
+                                    <label class="form-label" for="provider-{{ p.id }}-api">API</label>
+                                    <select class="form-control" id="provider-{{ p.id }}-api" name="{{ p.id }}.api">
                                         <option value="openai-completions" {% if p.api == 'openai-completions' %}selected{% endif %}>OpenAI-compatible</option>
                                         <option value="ollama" {% if p.api == 'ollama' %}selected{% endif %}>Ollama native</option>
                                     </select>
                                 </div>
                                 <div class="mb-3">
-                                    <label class="form-label">API Key</label>
-                                    <input type="password" class="form-control" name="{{ p.id }}.api_key"
+                                    <label class="form-label" for="provider-{{ p.id }}-api-key">API Key</label>
+                                    <input type="password" class="form-control" id="provider-{{ p.id }}-api-key" name="{{ p.id }}.api_key"
                                         placeholder="{% if p.api_key_set %}•••••••• (leave blank to keep current key){% else %}enter API key{% endif %}">
                                 </div>
                             </div>
@@ -250,18 +250,18 @@
                         </div>
                         <div class="row mb-3 dj-fields-row collapse" id="djOptionsCollapse">
                             <div class="col-md-6 mb-2 mb-md-0">
-                                <label class="form-label">playlist name</label>
-                                <input type="text" class="form-control" name="playlist_name" value="naviDJ">
+                                <label class="form-label" for="djPlaylistName">playlist name</label>
+                                <input type="text" class="form-control" id="djPlaylistName" name="playlist_name" value="naviDJ">
                             </div>
                             <div class="col-md-6 mb-2 mb-md-0">
-                                <label class="form-label">min. songs</label>
-                                <input type="number" class="form-control" name="min_songs" value="35">
+                                <label class="form-label" for="djMinSongs">min. songs</label>
+                                <input type="number" class="form-control" id="djMinSongs" name="min_songs" value="35">
                             </div>
                         </div>
                     </div>
                     <div class="row mb-3">
                         <div class="col-md-12">
-                            <label class="form-label">what vibe are you going for?</label>
+                            <label class="form-label" for="djPromptInput">what vibe are you going for?</label>
                             <textarea class="form-control" name="prompt" rows="4" required id="djPromptInput"
                                 style="font-size:1.2em; min-height:90px;"></textarea>
                             <div id="djPromptHistory" class="prompt-history d-none"></div>
@@ -304,9 +304,7 @@
                             </div>
                         </div>
                         <div id="spotifyAuthButtons">
-                            <button type="button" class="btn btn-success me-2" id="spotifyLoginBtn">
-                                <i class="bi bi-spotify"></i> login with spotify
-                            </button>
+                            <button type="button" class="btn btn-success me-2" id="spotifyLoginBtn">login with spotify</button>
                             <span id="spotifyUserInfo" class="text-success">
                                 logged in as: <span id="spotifyUserName" class="text-success"></span>
                             </span>
@@ -377,8 +375,8 @@
                     </div>
                     <!-- Fallback manual input -->
                     <div class="mb-3" id="playlistManualInput">
-                        <label class="form-label">playlists (comma-separated, optional)</label>
-                        <input type="text" class="form-control" name="playlists">
+                        <label class="form-label" for="playlistManualInputField">playlists (comma-separated, optional)</label>
+                        <input type="text" class="form-control" id="playlistManualInputField" name="playlists">
                     </div>
                     <button type="submit" class="btn btn-primary"><b>run library porter</b></button>
                 </form>
