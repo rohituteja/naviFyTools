@@ -148,6 +148,20 @@ test('follow main toggles independent picker disabled state', () => {
     assert.equal(page.elements.selfImprovementModel.disabled, false);
 });
 
+test('PWA manifest icons match declared dimensions and page links', () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'static/manifest.json'), 'utf8'));
+    for (const icon of manifest.icons) {
+        const png = fs.readFileSync(path.join(__dirname, icon.src.replace(/^\//, '')));
+        const [width, height] = icon.sizes.split('x').map(Number);
+        assert.equal(png.readUInt32BE(16), width);
+        assert.equal(png.readUInt32BE(20), height);
+    }
+    const page = fs.readFileSync(path.join(__dirname, 'templates/index.html'), 'utf8');
+    assert.match(page, /favicon\.ico/);
+    assert.match(page, /apple-touch-icon\.png/);
+    assert.match(page, /manifest\.json/);
+});
+
 test('self improvement overview renders latest run summary', () => {
     const page = settingsPage(() => []);
     const overview = {
