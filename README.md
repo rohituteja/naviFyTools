@@ -361,7 +361,7 @@ Run isolated checks without writing to music services:
 
 ```bash
 python test_naviDJ.py
-python -m unittest -v test_run_history
+python -m unittest -v test_run_history test_llm_config
 node --test test_app.js
 python -m unittest -v test_music_processing
 ```
