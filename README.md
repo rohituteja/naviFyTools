@@ -142,11 +142,16 @@ feedback newest first (bounded per run), with prompt and compact track context.
 - Guidance is injected only into picker prompts as soft suggestions. Explicit
   prompts and exclusions win; candidate filtering is unchanged.
 
-Cron is not enabled by this change. After review approval, configure the runtime
+Cron remains disabled until review approval. After approval, configure the runtime
 user with read/write access to history, guidance, and their locks. Target midnight
-Central (`America/Chicago`, `0 0 * * *`) and verify the scheduler's `CRON_TZ`/timezone
-and runtime permissions before enabling it. No live playlist generation is part of
-the self-improvement job.
+Central (`America/Chicago`). Debian cron on this host runs in UTC and does not support
+per-user `CRON_TZ`; the approved `/etc/cron.d/navidj-self-improve` entry therefore uses
+an hourly root job guarded by `TZ=America/Chicago date +%H:%M = 00:00`. Root matches
+the existing root-owned history and service runtime. No live playlist generation is
+part of the self-improvement job.
+
+For a manual apply, `--approved-report-hash` requires the exact reviewed report;
+a different model proposal is refused before guidance is written.
 
 - **Get your API keys:**
   - [OpenAI API key](https://platform.openai.com/account/api-keys)

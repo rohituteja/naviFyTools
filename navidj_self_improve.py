@@ -39,6 +39,13 @@ def text_hash(value):
     return hashlib.sha256(normalize_text(value).encode()).hexdigest()
 
 
+def report_hash(report):
+    """Hash approval-relevant report fields, excluding applied state."""
+    payload = {key: value for key, value in report.items() if key != "applied"}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _sort_time(value):
     if not value:
         return float("-inf")
@@ -151,14 +158,20 @@ def _report(state, result, items, provider_id, model_id, thinking, applied):
     }
 
 
-def perform(config_path, history_path, guidance_path, apply=False, now=None):
+def _check_approval(report, apply, expected_hash):
+    if apply and expected_hash is not None and report_hash(report) != expected_hash:
+        raise ValueError("Proposal does not match approved review; refusing apply")
+    return report
+
+
+def perform(config_path, history_path, guidance_path, apply=False, now=None, approved_report_hash=None):
     config = llm_config.load_json_config(config_path)
     provider_id, model_id, provider, thinking = _chat_selection(config)
     old_state = navidj_guidance.load_state(guidance_path)
     history = run_history.read(history_path, strict=True, create_lock=apply)
     items = collect_feedback(history, old_state["processed"])
     if not items:
-        return {
+        report = {
             "status": "no_feedback",
             "model": f"{provider_id}/{model_id}",
             "thinking": {"requested": thinking["requested"], "mode": thinking["mode"], "enabled": thinking["enabled"], "level": thinking["level"]},
@@ -168,6 +181,7 @@ def perform(config_path, history_path, guidance_path, apply=False, now=None):
             "diff": {"added": [], "updated": [], "retired": [], "unchanged": [rule["id"] for rule in old_state["rules"]]},
             "applied": False,
         }
+        return _check_approval(report, apply, approved_report_hash)
 
     messages = build_messages(items, old_state)
     content = llm_client.chat(
@@ -194,9 +208,11 @@ def perform(config_path, history_path, guidance_path, apply=False, now=None):
     new_state["model"] = f"{provider_id}/{model_id}"
     new_state["thinking"] = thinking["requested"]
     navidj_guidance.validate_state(new_state)
+    report = _report(new_state, result, items, provider_id, model_id, thinking, apply)
+    _check_approval(report, apply, approved_report_hash)
     if apply:
         navidj_guidance.write_state(guidance_path, new_state)
-    return _report(new_state, result, items, provider_id, model_id, thinking, apply)
+    return report
 
 
 @contextmanager
@@ -213,11 +229,11 @@ def apply_lock(path):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def run(mode, config_path=DEFAULT_CONFIG, history_path=DEFAULT_HISTORY, guidance_path=DEFAULT_GUIDANCE):
+def run(mode, config_path=DEFAULT_CONFIG, history_path=DEFAULT_HISTORY, guidance_path=DEFAULT_GUIDANCE, approved_report_hash=None):
     if mode == "apply":
         with apply_lock(guidance_path):
-            return perform(config_path, history_path, guidance_path, apply=True)
-    return perform(config_path, history_path, guidance_path, apply=False)
+            return perform(config_path, history_path, guidance_path, apply=True, approved_report_hash=approved_report_hash)
+    return perform(config_path, history_path, guidance_path, apply=False, approved_report_hash=approved_report_hash)
 
 
 def main(argv=None):
@@ -228,9 +244,15 @@ def main(argv=None):
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--history", default=DEFAULT_HISTORY)
     parser.add_argument("--guidance", default=DEFAULT_GUIDANCE)
+    parser.add_argument("--approved-report-hash", help="require this exact review report hash before apply")
     args = parser.parse_args(argv)
+    if args.review and args.approved_report_hash:
+        parser.error("--approved-report-hash requires --apply")
     try:
-        report = run("apply" if args.apply else "review", args.config, args.history, args.guidance)
+        report = run(
+            "apply" if args.apply else "review", args.config, args.history, args.guidance,
+            approved_report_hash=args.approved_report_hash,
+        )
     except Exception as exc:
         detail = str(exc) if isinstance(exc, (ValueError, OSError, llm_client.ChatError)) else type(exc).__name__
         print(f"ERROR: {type(exc).__name__}: {detail}", file=sys.stderr)

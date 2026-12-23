@@ -90,8 +90,15 @@ class SelfImprovementTests(unittest.TestCase):
                 self.assertEqual(report["sources"], ["run-1"])
                 self.assertEqual(report["diff"]["added"][0]["text"], "prefer jazz")
                 self.assertEqual(chat.call_args.kwargs["thinking"]["level"], "xhigh")
+                approval_hash = job.report_hash(report)
+                with self.assertRaises(ValueError):
+                    job.run("apply", str(config_path), str(history_path), str(guidance_path), approved_report_hash="0" * 64)
+                self.assertFalse(guidance_path.exists())
 
-                applied = job.run("apply", str(config_path), str(history_path), str(guidance_path))
+                applied = job.run(
+                    "apply", str(config_path), str(history_path), str(guidance_path),
+                    approved_report_hash=approval_hash,
+                )
                 self.assertTrue(applied["applied"])
                 saved = json.loads(guidance_path.read_text())
                 self.assertEqual(saved["guidance_version"], 1)
