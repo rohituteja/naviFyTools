@@ -662,44 +662,51 @@ triggerTabList.forEach(function (triggerEl) {
 // Config dropdown triangle rotation
 const configSection = document.getElementById('configSection');
 const configTriangle = document.getElementById('configTriangle');
+const configHeader = document.querySelector('[data-bs-target="#configSection"]');
 if (configSection && configTriangle) {
-    configSection.addEventListener('show.bs.collapse', function () {
-        configTriangle.style.transform = 'rotate(90deg)';
-    });
-    configSection.addEventListener('hide.bs.collapse', function () {
-        configTriangle.style.transform = 'rotate(0deg)';
-    });
+    const setConfigExpanded = expanded => {
+        configTriangle.style.transform = expanded ? 'rotate(90deg)' : 'rotate(0deg)';
+        if (configHeader) configHeader.setAttribute('aria-expanded', String(expanded));
+    };
+    configSection.addEventListener('show.bs.collapse', () => setConfigExpanded(true));
+    configSection.addEventListener('hide.bs.collapse', () => setConfigExpanded(false));
     // Set initial state
-    if (configSection.classList.contains('show')) {
-        configTriangle.style.transform = 'rotate(90deg)';
-    } else {
-        configTriangle.style.transform = 'rotate(0deg)';
-    }
-} 
+    setConfigExpanded(configSection.classList.contains('show'));
+    configHeader?.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            configHeader.click();
+        }
+    });
+}
 
 // DJ options dropdown triangle rotation and collapse logic
 const djOptionsCollapse = document.getElementById('djOptionsCollapse');
 const djOptionsTriangle = document.getElementById('djOptionsTriangle');
 const djOptionsHeader = document.getElementById('djOptionsHeader');
 if (djOptionsCollapse && djOptionsTriangle && djOptionsHeader) {
-    djOptionsCollapse.addEventListener('show.bs.collapse', function () {
-        djOptionsTriangle.style.transform = 'rotate(90deg)';
-    });
-    djOptionsCollapse.addEventListener('hide.bs.collapse', function () {
-        djOptionsTriangle.style.transform = 'rotate(0deg)';
-    });
+    const setDjOptionsExpanded = expanded => {
+        djOptionsTriangle.style.transform = expanded ? 'rotate(90deg)' : 'rotate(0deg)';
+        djOptionsHeader.setAttribute('aria-expanded', String(expanded));
+    };
+    djOptionsCollapse.addEventListener('show.bs.collapse', () => setDjOptionsExpanded(true));
+    djOptionsCollapse.addEventListener('hide.bs.collapse', () => setDjOptionsExpanded(false));
     // Set initial state
-    if (djOptionsCollapse.classList.contains('show')) {
-        djOptionsTriangle.style.transform = 'rotate(90deg)';
-    } else {
-        djOptionsTriangle.style.transform = 'rotate(0deg)';
-    }
+    setDjOptionsExpanded(djOptionsCollapse.classList.contains('show'));
     // By default, collapse on small screens
-    if (window.innerWidth < 768) {
-        const bsCollapse = bootstrap.Collapse.getOrCreateInstance(djOptionsCollapse);
+    if (window.matchMedia('(max-width: 767px)').matches) {
+        const bsCollapse = bootstrap.Collapse.getOrCreateInstance(djOptionsCollapse, { toggle: false });
+        djOptionsCollapse.classList.remove('show');
         bsCollapse.hide();
+        setDjOptionsExpanded(false);
     }
-} 
+    djOptionsHeader.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            djOptionsHeader.click();
+        }
+    });
+}
 
 // Spotify Authentication Management
 let spotifyAuthStatus = null;
@@ -917,14 +924,16 @@ function historyLatestHtml(entries) {
 
 function renderHistoryTracklist(tracks) {
     return (tracks || []).map(t => {
-        let line = `${escapeHtml(t.title || 'Unknown title')} — ${escapeHtml(t.artist || 'Unknown artist')}`;
-        if (t.album) line += ` — ${escapeHtml(t.album)}`;
-        if (t.year) line += ` (${escapeHtml(t.year)})`;
-        return `<li>${line}</li>`;
+        const primary = `${escapeHtml(t.title || 'Unknown title')} — ${escapeHtml(t.artist || 'Unknown artist')}`;
+        const metadata = [];
+        if (t.album) metadata.push(t.album);
+        if (t.year) metadata.push(`(${t.year})`);
+        const secondary = metadata.map(escapeHtml).join(' ');
+        return `<li><span class="track-primary">${primary}</span>${secondary ? ` <span class="track-secondary">— ${secondary}</span>` : ''}</li>`;
     }).join('');
 }
 
-function renderHistoryEntry(entry) {
+function renderHistoryEntry(entry, isLatest = false) {
     const panel = document.createElement('div');
     panel.className = 'dj-panel history-entry';
 
@@ -936,6 +945,8 @@ function renderHistoryEntry(entry) {
         ? `<div>${escapeHtml(prompt)}</div>`
         : `<details><summary>${escapeHtml(prompt.slice(0, 140) + '…')}</summary><div>${escapeHtml(prompt)}</div></details>`;
     const logHtml = (entry.log || []).map(escapeHtml).join('<br>');
+    const hasFeedback = !!(entry.feedback && entry.feedback.text);
+    const feedbackOpen = isLatest ? ' open' : '';
 
     panel.innerHTML = `
         <h6>${escapeHtml(entry.playlist_name || 'playlist')} — ${escapeHtml(entry.track_count)} tracks${failed}</h6>
@@ -947,14 +958,14 @@ function renderHistoryEntry(entry) {
         <details><summary>decision log</summary>
             <div class="output-container history-log">${logHtml}</div>
         </details>
-        <div class="mt-2">
-            <span class="form-label">your feedback</span>
-            <textarea class="form-control history-feedback" rows="3"></textarea>
+        <details class="history-feedback-box"${feedbackOpen}>
+            <summary>your feedback${hasFeedback ? ' · saved' : ''}</summary>
+            <textarea class="form-control history-feedback mt-2" rows="3" aria-label="feedback for ${escapeHtml(entry.playlist_name || 'playlist')}"></textarea>
             <div class="mt-2 d-flex gap-2 align-items-center">
                 <button type="button" class="btn btn-primary btn-sm history-feedback-save">save feedback</button>
                 <span class="history-feedback-status"></span>
             </div>
-        </div>`;
+        </details>`;
 
     const textarea = panel.querySelector('.history-feedback');
     const saveBtn = panel.querySelector('.history-feedback-save');
@@ -1050,7 +1061,7 @@ async function loadPlaylistHistory() {
             return;
         }
         container.innerHTML = historyLatestHtml(entries);
-        entries.forEach(entry => container.appendChild(renderHistoryEntry(entry)));
+        entries.forEach((entry, index) => container.appendChild(renderHistoryEntry(entry, index === 0)));
     } catch (err) {
         container.innerHTML = `<div class="log-error">${escapeHtml('error loading history: ' + err)}</div>`;
     }

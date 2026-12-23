@@ -162,6 +162,15 @@ test('PWA manifest icons match declared dimensions and page links', () => {
     assert.match(page, /manifest\.json/);
 });
 
+test('advanced settings and compact history feedback hooks are present', () => {
+    const template = fs.readFileSync(path.join(__dirname, 'templates/index.html'), 'utf8');
+    assert.match(template, /<details class="config-section mb-3 advanced-config">/);
+    assert.match(template, /<summary>advanced configuration<\/summary>/);
+    assert.match(template, /aria-expanded="false" aria-controls="djOptionsCollapse"/);
+    assert.match(source, /history-feedback-box/);
+    assert.match(source, /track-secondary/);
+});
+
 test('self improvement overview renders latest run summary', () => {
     const page = settingsPage(() => []);
     const overview = {

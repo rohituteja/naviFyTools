@@ -29,6 +29,7 @@
         <!-- Configuration Section -->
         <div class="card mb-4">
             <div class="card-header d-flex align-items-center" data-bs-toggle="collapse" data-bs-target="#configSection"
+                role="button" tabindex="0" aria-expanded="false" aria-controls="configSection"
                 style="cursor: pointer;">
                 <span class="dropdown-triangle me-2" id="configTriangle">&#9654;</span>
                 <h5 class="mb-0"><b>configuration settings</b></h5>
@@ -78,28 +79,28 @@
                             </div>
                             <div class="row mt-2">
                                 <div class="col-md-12">
-                                    <div class="form-check form-switch d-flex align-items-center">
+                                    <div class="form-check form-switch">
                                         <input type="hidden" name="llm.thinking_enabled" value="off">
                                         <input class="form-check-input" type="checkbox" role="switch" id="thinkingToggle"
                                             name="llm.thinking_enabled" value="on" data-section="llm"
                                             data-key="thinking_enabled" {% if llm_defaults.thinking_enabled %}checked{% endif %}>
-                                        <label class="form-check-label ms-3 mb-0" for="thinkingToggle">Enable Thinking</label>
-                                        <small class="form-text text-muted d-block mt-1">When enabled, the model will
-                                            use its internal reasoning capability where the configured provider supports it.
-                                            Compatible providers receive the existing chat-template flag; native Ollama uses
-                                            its native think option.</small>
+                                        <label class="form-check-label" for="thinkingToggle">Enable Thinking</label>
                                     </div>
+                                    <small class="form-text text-muted d-block mt-1">When enabled, the model will
+                                        use its internal reasoning capability where the configured provider supports it.
+                                        Compatible providers receive the existing chat-template flag; native Ollama uses
+                                        its native think option.</small>
                                 </div>
                             </div>
                         </div>
 
                         <div class="config-section mb-2" id="selfImprovementSettings">
                             <h5>Self-improvement</h5>
-                            <div class="form-check form-switch d-flex align-items-center mb-3">
+                            <div class="form-check form-switch mb-3">
                                 <input type="hidden" name="llm.self_improvement_follow_main" value="off">
                                 <input class="form-check-input" type="checkbox" role="switch" id="selfImprovementFollowMain"
                                     name="llm.self_improvement_follow_main" value="on" {% if self_improvement_defaults.follow_main %}checked{% endif %}>
-                                <label class="form-check-label ms-3 mb-0" for="selfImprovementFollowMain">Use main DJ model</label>
+                                <label class="form-check-label" for="selfImprovementFollowMain">Use main DJ model</label>
                             </div>
                             <div class="row">
                                 <div class="col-md-4 mb-3">
@@ -167,11 +168,11 @@
                                 <small class="form-text">Absolute path on the server to the master library Navidrome
                                     scans. Uploads are added here.</small>
                             </div>
-                            <div class="form-check form-switch d-flex align-items-center mb-3">
+                            <div class="form-check form-switch mb-3">
                                 <input type="hidden" name="lyrics.enabled" value="false">
                                 <input class="form-check-input" type="checkbox" role="switch" id="lyricsToggle"
                                     name="lyrics.enabled" value="true" {% if lyrics_enabled %}checked{% endif %}>
-                                <label class="form-check-label ms-3 mb-0" for="lyricsToggle">Fetch Missing Lyrics</label>
+                                <label class="form-check-label" for="lyricsToggle">Fetch Missing Lyrics</label>
                             </div>
                             <small class="form-text d-block mb-3">Looks up lyrics on LRCLIB for uploads and songs
                                 matched by library porter. Existing lyrics are kept.</small>
@@ -195,27 +196,39 @@
                         </div>
 
                         <!-- Other Configuration Sections -->
+                        {% set advanced = namespace(found=false) %}
                         {% for section in config.sections() %}
                         {% if section not in ['llm', 'openai', 'ollama', 'custom', 'music_directory', 'lyrics', 'rockbox'] and section not in provider_ids %}
-                        <div class="config-section mb-2">
-                            <h5>{{ section }}</h5>
-                            {% for key, value in config[section].items() %}
-                            {% set full_key = section ~ '.' ~ key %}
-                            <div class="mb-3">
-                                <label class="form-label">{{ key }}</label>
-                                {% if full_key in secret_flags %}
-                                <input type="password" class="form-control" name="{{ full_key }}"
-                                    data-section="{{ section }}" data-key="{{ key }}"
-                                    placeholder="{% if secret_flags[full_key] %}•••••••• (leave blank to keep current value){% else %}not set{% endif %}">
-                                {% else %}
-                                <input type="text" class="form-control" name="{{ full_key }}"
-                                    value="{{ value }}" data-section="{{ section }}" data-key="{{ key }}">
-                                {% endif %}
-                            </div>
-                            {% endfor %}
-                        </div>
+                        {% set advanced.found = true %}
                         {% endif %}
                         {% endfor %}
+                        {% if advanced.found %}
+                        <details class="config-section mb-3 advanced-config">
+                            <summary>advanced configuration</summary>
+                            {% for section in config.sections() %}
+                            {% if section not in ['llm', 'openai', 'ollama', 'custom', 'music_directory', 'lyrics', 'rockbox'] and section not in provider_ids %}
+                            <div class="config-section mb-2">
+                                <h5>{{ section.replace('_', ' ').title() }}</h5>
+                                {% for key, value in config[section].items() %}
+                                {% set full_key = section ~ '.' ~ key %}
+                                {% set input_id = 'config-' ~ (section|replace('_', '-')|replace(' ', '-')) ~ '-' ~ (key|replace('_', '-')|replace(' ', '-')) %}
+                                <div class="mb-3">
+                                    <label class="form-label" for="{{ input_id }}">{{ key.replace('_', ' ').title() }}</label>
+                                    {% if full_key in secret_flags %}
+                                    <input type="password" class="form-control" id="{{ input_id }}" name="{{ full_key }}"
+                                        data-section="{{ section }}" data-key="{{ key }}"
+                                        placeholder="{% if secret_flags[full_key] %}•••••••• (leave blank to keep current value){% else %}not set{% endif %}">
+                                    {% else %}
+                                    <input type="text" class="form-control" id="{{ input_id }}" name="{{ full_key }}"
+                                        value="{{ value }}" data-section="{{ section }}" data-key="{{ key }}">
+                                    {% endif %}
+                                </div>
+                                {% endfor %}
+                            </div>
+                            {% endif %}
+                            {% endfor %}
+                        </details>
+                        {% endif %}
                         <button type="submit" class="btn btn-primary">save configuration</button>
                     </form>
                 </div>
@@ -245,6 +258,7 @@
                     <div class="card mb-3">
                         <div class="card-header d-flex align-items-center d-md-none" id="djOptionsHeader"
                             data-bs-toggle="collapse" data-bs-target="#djOptionsCollapse"
+                            role="button" tabindex="0" aria-expanded="false" aria-controls="djOptionsCollapse"
                             style="cursor: pointer; width: 100%;">
                             <span class="dropdown-triangle me-2" id="djOptionsTriangle">&#9654;</span>
                             <span class="mb-0"><b>dj options</b></span>
