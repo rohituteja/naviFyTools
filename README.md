@@ -259,6 +259,7 @@ Sync playlists and likes:
 python portLibrary.py --sync-starred y --sync-playlists y --import-liked y --import-playlists y
 ```
 - **Note**: By default, this script ignores playlists named `naviDJ` to avoid circular syncs. When syncing TO Spotify, it only adds missing songs (does not overwrite).
+- Imports Spotify playlist cover art into Navidrome via its native API; missing or failed images do not block track transfer.
 
 #### portGenres.py
 Update local music tags:

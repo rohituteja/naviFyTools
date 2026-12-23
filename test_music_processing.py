@@ -13,7 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 import xml.etree.ElementTree as ET
 
 from mutagen.flac import FLAC, Picture
@@ -639,6 +639,9 @@ class PorterTests(AudioFixture):
         self.porter.LYRICS_ENABLED = True
         self.porter._lyrics_seen.clear()
         self.porter._lyrics_changed = False
+        self.porter.SUBSONIC_BASE_URL = "http://navidrome.invalid/rest"
+        self.porter.SUBSONIC_AUTH_PARAMS = {**self.porter.SUBSONIC_AUTH_PARAMS, "u": "test", "p": "test"}
+        self.porter._navidrome_token = None
 
     def test_porter_maps_getsong_path_and_enriches_only_once_per_id(self):
         song = ET.fromstring('<subsonic-response><song path="_FLACS/Album Artist - Album/01 - Song.flac"/></subsonic-response>')
@@ -687,6 +690,50 @@ class PorterTests(AudioFixture):
                 with patch.object(self.porter, "_check_subsonic_response", return_value=root):
                     self.porter.enrich_matched_song(path)
             enrich.assert_not_called()
+
+    def test_porter_uploads_cover_through_navidrome_native_api(self):
+        image = MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"})
+        image.iter_content.return_value = [b"fake-", b"jpeg"]
+        image.__enter__.return_value = image
+        login = response(data={"token": "native-token"})
+        upload = response(data={"status": "ok"})
+        with patch("requests.get", return_value=image) as get, \
+             patch("requests.post", side_effect=[login, upload, upload]) as post:
+            self.assertTrue(self.porter.set_navidrome_playlist_image("pl-1", "https://spotify.invalid/cover"))
+            self.assertTrue(self.porter.set_navidrome_playlist_image("pl-1", "https://spotify.invalid/cover"))
+        self.assertTrue(get.call_args.kwargs["stream"])
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(post.call_args_list[0].args[0], "http://navidrome.invalid/auth/login")
+        self.assertEqual(post.call_args_list[0].kwargs["json"], {"username": "test", "password": "test"})
+        for call in post.call_args_list[1:]:
+            self.assertEqual(call.args[0], "http://navidrome.invalid/api/playlist/pl-1/image")
+            self.assertEqual(call.kwargs["headers"], {"X-ND-Authorization": "Bearer native-token"})
+            self.assertEqual(call.kwargs["files"]["image"],
+                             ("cover.jpg", b"fake-jpeg", "image/jpeg"))
+
+    def test_porter_cover_upload_rejects_bad_image_and_http_error(self):
+        self.porter._navidrome_token = "native-token"
+        for content_type, chunks in (
+            ("text/html", [b"<html>not an image</html>"]),
+            ("image/jpeg", [b"x" * (self.porter.MAX_PLAYLIST_IMAGE_BYTES + 1)]),
+        ):
+            image = MagicMock(status_code=200, headers={"Content-Type": content_type})
+            image.iter_content.return_value = chunks
+            image.__enter__.return_value = image
+            with patch("requests.get", return_value=image), patch("requests.post") as post, \
+                 patch("builtins.print") as log:
+                self.assertFalse(self.porter.set_navidrome_playlist_image("pl-1", "https://spotify.invalid/cover"))
+            post.assert_not_called()
+            self.assertIn("failed to fetch image", log.call_args.args[0])
+
+        image = MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"})
+        image.iter_content.return_value = [b"jpeg"]
+        image.__enter__.return_value = image
+        denied = response(403, data={})
+        with patch("requests.get", return_value=image), \
+             patch("requests.post", return_value=denied), patch("builtins.print") as log:
+            self.assertFalse(self.porter.set_navidrome_playlist_image("pl-1", "https://spotify.invalid/cover"))
+        self.assertIn("upload failed", log.call_args.args[0])
 
     def test_porter_requests_single_scan_after_enrichment(self):
         def run():

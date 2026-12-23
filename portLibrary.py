@@ -28,6 +28,14 @@ from music_processing import enrich_lyrics, local_song_path, music_folder, reque
 # block the script indefinitely (and so bad credentials fail fast instead of
 # looking identical to "no match").
 HTTP_TIMEOUT = 15
+MAX_PLAYLIST_IMAGE_BYTES = 10 * 1024 * 1024
+PLAYLIST_IMAGE_FILENAMES = {
+    "image/jpeg": "cover.jpg",
+    "image/png": "cover.png",
+    "image/webp": "cover.webp",
+    "image/gif": "cover.gif",
+}
+_navidrome_token = None
 
 # Load secrets from secrets.txt
 secrets = configparser.ConfigParser(interpolation=None)
@@ -215,21 +223,79 @@ def _check_subsonic_response(response, context):
     return root
 
 
-def set_subsonic_playlist_image(playlist_id, image_url):
-    try:
-        image_resp = requests.get(image_url, timeout=HTTP_TIMEOUT)
-        image_resp.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        print(f"[HTTP ERROR] set_subsonic_playlist_image: failed to fetch image '{image_url}' - {e}")
-        return False
+def _navidrome_base_url():
+    base = (SUBSONIC_BASE_URL or "").rstrip("/")
+    return base[:-5] if base.endswith("/rest") else base
 
+
+def _get_navidrome_token():
+    global _navidrome_token
+    if _navidrome_token:
+        return _navidrome_token
+    username = SUBSONIC_AUTH_PARAMS.get("u")
+    password = SUBSONIC_AUTH_PARAMS.get("p")
+    if not username or password is None:
+        raise ValueError("missing Subsonic credentials for Navidrome API login")
     response = requests.post(
-        f"{SUBSONIC_BASE_URL}/updatePlaylist",
-        params={**SUBSONIC_AUTH_PARAMS, 'playlistId': playlist_id},
-        files={"coverArt": image_resp.content},
+        f"{_navidrome_base_url()}/auth/login",
+        json={"username": username, "password": password},
         timeout=HTTP_TIMEOUT,
     )
-    return _check_subsonic_response(response, context=f"updatePlaylist(coverArt) for playlist {playlist_id}") is not None
+    response.raise_for_status()
+    token = response.json().get("token")
+    if not isinstance(token, str) or not token:
+        raise ValueError("Navidrome login returned no token")
+    _navidrome_token = token
+    return token
+
+
+def _fetch_playlist_image(image_url):
+    with requests.get(image_url, timeout=HTTP_TIMEOUT, stream=True) as response:
+        response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        filename = PLAYLIST_IMAGE_FILENAMES.get(content_type)
+        if not filename:
+            raise ValueError(f"unsupported image content type '{content_type}'")
+        chunks, size = [], 0
+        for chunk in response.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > MAX_PLAYLIST_IMAGE_BYTES:
+                raise ValueError("playlist image exceeds 10 MB limit")
+            chunks.append(chunk)
+    if not chunks:
+        raise ValueError("playlist image is empty")
+    return b"".join(chunks), filename, content_type
+
+
+def set_navidrome_playlist_image(playlist_id, image_url):
+    if not playlist_id:
+        print("[Navidrome ERROR] set_navidrome_playlist_image: missing playlist id")
+        return False
+    try:
+        token = _get_navidrome_token()
+        image_bytes, filename, content_type = _fetch_playlist_image(image_url)
+    except (requests.RequestException, ValueError) as e:
+        print(f"[HTTP ERROR] set_navidrome_playlist_image: failed to fetch image - {e}")
+        return False
+
+    try:
+        response = requests.post(
+            f"{_navidrome_base_url()}/api/playlist/{playlist_id}/image",
+            headers={"X-ND-Authorization": f"Bearer {token}"},
+            files={"image": (filename, image_bytes, content_type)},
+            timeout=HTTP_TIMEOUT,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"[HTTP ERROR] set_navidrome_playlist_image: upload failed - {e}")
+        return False
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        print("[Navidrome ERROR] set_navidrome_playlist_image: unexpected upload response")
+        return False
+    return True
 
 
 def search_subsonic_song(song_title, artist_names):
@@ -710,7 +776,7 @@ def run():
             img = fetch_spotify_playlist_image(pl['id'])
             if create_or_update_subsonic_playlist(name, ids, desc):
                 print(f"Playlist '{name}' successfully transferred.")
-                if img and set_subsonic_playlist_image(get_subsonic_playlist_id(name), img):
+                if img and set_navidrome_playlist_image(get_subsonic_playlist_id(name), img):
                     print(f"Image for '{name}' set successfully.")
 
         print("All playlists have been successfully transferred.")
