@@ -19,7 +19,10 @@ llm_config.json
 .llm-config-*
 navidj_guidance.json
 navidj_guidance.json.lock
+navidj_guidance.json.last_run.json
+navidj_self_improve_last_run.json
 .navidj-guidance-*
+.navidj-self-improve-last-run-*
 
 # Local agent tooling, notes, one-off scripts
 .agents/

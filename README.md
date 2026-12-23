@@ -131,9 +131,10 @@ feedback newest first (bounded per run), with prompt and compact track context.
 - `python3 navidj_self_improve.py --review` is read-only locally: it prints the
   proposed guidance, exact diff, source run IDs, model, and thinking selection.
 - `--apply` atomically writes `navidj_guidance.json` only after that report has
-  been reviewed and approved. The guidance file, lock, and temporary files are
-  ignored by git. Corrupt guidance disables guidance for generation but makes
-  apply fail without replacing the corrupt file.
+  been reviewed and approved, then records a safe overview in
+  `navidj_self_improve_last_run.json`. Guidance, overview, locks, and temporary
+  files are ignored by git. Corrupt guidance disables guidance for generation but
+  makes apply fail without replacing the corrupt file. `--review` writes neither file.
 - `naviDJ.selfImprovement.model` is independent of the main DJ model. Omit it or
   set it to `null` to follow the main selection; an explicitly saved provider/model
   must exist and invalid selections fail without fallback. `thinking` defaults to
@@ -141,8 +142,15 @@ feedback newest first (bounded per run), with prompt and compact track context.
   saved capability/map metadata and fail when unsupported.
 - Guidance is injected only into picker prompts as soft suggestions. Explicit
   prompts and exclusions win; candidate filtering is unchanged.
+- Settings UI exposes independent self-improvement provider/model/thinking controls,
+  including “Use main DJ model.” Duplicate internal `stinkyembed`/legacy provider
+  cards are hidden; embedding backend settings remain in `secrets.txt`, and one
+  embedding-model selector remains available.
+- History tab fetches `GET /self_improvement/last_run` for a bounded overview above
+  playlist runs. It refreshes on tab activation and every 30 seconds while visible;
+  raw feedback, rules, logs, and credentials are not included.
 
-Cron remains disabled until review approval. After approval, configure the runtime
+Cron enablement requires review approval. After approval, configure the runtime
 user with read/write access to history, guidance, and their locks. Target midnight
 Central (`America/Chicago`). Debian cron on this host runs in UTC and does not support
 per-user `CRON_TZ`; the approved `/etc/cron.d/navidj-self-improve` entry therefore uses
@@ -393,7 +401,7 @@ Run isolated checks without writing to music services:
 
 ```bash
 python test_naviDJ.py
-python -m unittest -v test_run_history test_llm_config test_navidj_self_improve
+python -m unittest -v test_run_history test_llm_config test_navidj_self_improve test_self_improvement_web
 node --test test_app.js
 python -m unittest -v test_music_processing
 ```

@@ -19,6 +19,10 @@ from ollama_utils import normalize_ollama_url
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llm_config.json")
 GENERATION_KEYS = {"provider", "model", "chunk_size", "thinking_enabled", "picker_max_tokens", "metadata_max_tokens"}
 SETTING_KEYS = {"chunk_size", "picker_max_tokens", "metadata_max_tokens"}
+SELF_IMPROVEMENT_FORM_KEYS = {
+    "self_improvement_provider", "self_improvement_model",
+    "self_improvement_thinking", "self_improvement_follow_main",
+}
 
 
 def _path(path=None):
@@ -343,6 +347,41 @@ def resolve_self_thinking(config, provider_id, model_id, requested="on"):
     return result
 
 
+def public_self_improvement_defaults(config):
+    """Return browser-safe self-improvement settings without changing DJ defaults."""
+    defaults = config.get("naviDJ", {})
+    values = defaults.get("selfImprovement", {}) if isinstance(defaults, dict) else {}
+    if not isinstance(values, dict):
+        values = {}
+    main_provider, main_model = selection(config)
+    raw_ref = values.get("model")
+    follow_main = not bool(raw_ref)
+    try:
+        provider, model, values, explicit = self_improvement_selection(config)
+        thinking = resolve_self_thinking(config, provider, model, values.get("thinking", "on"))
+        return {
+            "provider": provider,
+            "model": model,
+            "follow_main": not explicit,
+            "thinking": thinking["requested"],
+            "thinking_mode": thinking["mode"],
+            "thinking_enabled": thinking["enabled"],
+            "thinking_level": thinking["level"],
+        }
+    except ValueError as exc:
+        # Keep settings page usable so invalid saved values can be corrected.
+        raw_provider, raw_model = main_provider, main_model
+        if isinstance(raw_ref, str) and "/" in raw_ref:
+            raw_provider, raw_model = raw_ref.split("/", 1)
+        return {
+            "provider": raw_provider or main_provider,
+            "model": raw_model or ("" if follow_main else main_model),
+            "follow_main": follow_main,
+            "thinking": str(values.get("thinking", "on")),
+            "error": str(exc),
+        }
+
+
 def discover_models(provider):
     """Discover IDs from Ollama native or OpenAI-compatible provider APIs."""
     api = normalize_api(provider.get("api", "openai-completions"))
@@ -391,6 +430,54 @@ def public_provider(provider_id, provider):
     }
 
 
+def _update_self_improvement_form(config, llm, providers):
+    if not any(key in llm for key in SELF_IMPROVEMENT_FORM_KEYS):
+        return
+    defaults = config.setdefault("naviDJ", {})
+    values = defaults.setdefault("selfImprovement", {})
+    if not isinstance(values, dict):
+        raise ValueError("naviDJ.selfImprovement must be an object")
+
+    follow_submitted = "self_improvement_follow_main" in llm
+    follow = _bool(llm.get("self_improvement_follow_main", False)) if follow_submitted else False
+    provider_submitted = "self_improvement_provider" in llm
+    model_submitted = "self_improvement_model" in llm
+    current_ref = values.get("model")
+    if isinstance(current_ref, dict):
+        current_ref = current_ref.get("primary", "")
+    if isinstance(current_ref, str) and "/" in current_ref:
+        current_provider, current_model = current_ref.split("/", 1)
+    else:
+        current_provider, current_model = selection(config)
+
+    if follow:
+        values["model"] = None
+    elif model_submitted and not provider_submitted and not str(llm.get("self_improvement_model") or "").strip():
+        values["model"] = None
+    elif provider_submitted or model_submitted:
+        provider_id = str(llm.get("self_improvement_provider", current_provider)).strip()
+        if provider_id not in providers:
+            raise ValueError(f"Unknown self-improvement provider '{provider_id}'")
+        if provider_submitted and not model_submitted and provider_id != current_provider:
+            raise ValueError("Select a self-improvement model for the new provider")
+        raw_model = current_model if not model_submitted else llm.get("self_improvement_model")
+        model = str(raw_model or "").strip()
+        if not model:
+            raise ValueError("Select a self-improvement model; discovery may be offline")
+        models = providers[provider_id].setdefault("models", [])
+        if model not in _model_ids(models):
+            models.append({"id": model})
+        values["model"] = f"{provider_id}/{model}"
+    elif follow_submitted and not follow and not values.get("model"):
+        raise ValueError("Select a self-improvement model or follow main DJ")
+
+    if "self_improvement_thinking" in llm or provider_submitted or model_submitted or follow:
+        provider_id, model_id, _, _ = self_improvement_selection(config)
+        requested = llm.get("self_improvement_thinking", values.get("thinking", "on"))
+        thinking = resolve_self_thinking(config, provider_id, model_id, requested)
+        values["thinking"] = thinking["requested"]
+
+
 def update_from_form(config, form):
     """Apply the existing flat form payload to saved JSON defaults."""
     providers = provider_map(config)
@@ -436,4 +523,5 @@ def update_from_form(config, form):
             config.setdefault("naviDJ", {})[key] = _bool(value)
         else:
             config.setdefault("naviDJ", {})[key] = _int(value, key)
+    _update_self_improvement_form(config, llm, providers)
     return config

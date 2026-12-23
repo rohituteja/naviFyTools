@@ -42,6 +42,13 @@ Agreed scope from the 2026-07-12 audit (three-agent sweep of naviDJ.py, app.py/U
 4. Dead code: `_metadata_score` wrong-key debug (real field `_relevance_score`), unused `extract_prompt_artists`, unreachable fuzzy-match net in `_sanitize_playlist`, uncalled `filter_genres`.
 5. Security (LAN-appropriate): don't return API keys from `/get_config` or embed secrets in HTML; disable Flask `debug=True`.
 
+## Workstream E — Self-improvement settings and run visibility (2026-12-23)
+
+1. Hide duplicate internal `stinkyembed`/legacy provider sections from browser settings; keep required embedding backend config and one embedding-model selector.
+2. Expose independent self-improvement provider/model/thinking defaults in settings, with follow-main behavior and strict capability validation.
+3. Persist a bounded, atomic last apply/cron overview and show it above playlist history with safe refreshes; keep `--review` read-only.
+4. Cover config round-trips, UI behavior, overview API/rendering, and existing regressions before merging and pushing.
+
 ## Execution order
 
-A → D → B → C, committed per workstream. (portLibrary part of D can run in parallel with A — disjoint files.)
+A → D → B → C → E, committed per workstream. (portLibrary part of D can run in parallel with A — disjoint files.)

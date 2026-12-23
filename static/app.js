@@ -30,6 +30,8 @@ document.getElementById('configForm').addEventListener('submit', async (e) => {
 // LLM Configuration Management
 let currentLlmProvider = 'stinkyserver';
 let currentLlmModel = '';
+let currentSelfProvider = 'stinkyserver';
+let currentSelfModel = '';
 let currentEmbeddingModel = '';
 let embeddingProvider = 'stinkyembed';
 
@@ -47,8 +49,8 @@ function addModelOption(select, model, selected = false) {
     select.appendChild(option);
 }
 
-async function fetchModels(providerId, preserveModel) {
-    const modelSelect = document.getElementById('llmModelSelect');
+async function fetchModels(providerId, preserveModel, selectId = 'llmModelSelect') {
+    const modelSelect = document.getElementById(selectId);
     if (!modelSelect) return;
     if (preserveModel === undefined) {
         preserveModel = currentLlmModel || modelSelect.value || '';
@@ -68,7 +70,7 @@ async function fetchModels(providerId, preserveModel) {
             if (preserveModel && !models.includes(preserveModel)) {
                 addModelOption(modelSelect, preserveModel, true);
             }
-            currentLlmModel = modelSelect.value;
+            if (selectId === 'llmModelSelect') currentLlmModel = modelSelect.value;
             modelSelect.disabled = false;
             return;
         }
@@ -153,6 +155,37 @@ document.getElementById('llmModeSelect')?.addEventListener('change', async funct
 // LLM model change handler for config
 document.getElementById('llmModelSelect')?.addEventListener('change', function(e) {
     currentLlmModel = e.target.value;
+});
+
+function syncSelfImprovementFollowMain(enable = false) {
+    const follow = document.getElementById('selfImprovementFollowMain');
+    if (!follow) return;
+    ['selfImprovementProvider', 'selfImprovementModel'].forEach(id => {
+        const select = document.getElementById(id);
+        if (select && (follow.checked || enable)) select.disabled = follow.checked;
+    });
+}
+
+async function fetchSelfImprovementModels(providerId, preserveModel) {
+    await fetchModels(providerId, preserveModel, 'selfImprovementModel');
+    const select = document.getElementById('selfImprovementModel');
+    if (select) currentSelfModel = select.value;
+    syncSelfImprovementFollowMain();
+}
+
+document.getElementById('selfImprovementProvider')?.addEventListener('change', async function(e) {
+    currentSelfProvider = e.target.value;
+    currentSelfModel = '';
+    await fetchSelfImprovementModels(currentSelfProvider, '');
+});
+
+document.getElementById('selfImprovementModel')?.addEventListener('change', function(e) {
+    currentSelfModel = e.target.value;
+});
+
+document.getElementById('selfImprovementFollowMain')?.addEventListener('change', async function(e) {
+    syncSelfImprovementFollowMain(true);
+    if (!e.target.checked) await fetchSelfImprovementModels(currentSelfProvider, currentSelfModel);
 });
 
 // Embedding model change handler for config
@@ -962,9 +995,47 @@ function renderHistoryEntry(entry) {
     return panel;
 }
 
+function selfImprovementOverviewHtml(overview) {
+    if (!overview || overview.status === 'no_runs') {
+        return '<div class="history-meta">no self-improvement runs recorded yet.</div>';
+    }
+    if (overview.status === 'error') {
+        return `<div class="log-error">${escapeHtml(overview.error || 'could not load self-improvement overview')}</div>`;
+    }
+    const thinking = overview.thinking || {};
+    const guidance = overview.guidance || {};
+    const diff = overview.diff || {};
+    const when = overview.run_at ? new Date(overview.run_at).toLocaleString() : 'unknown time';
+    const hash = guidance.hash ? String(guidance.hash).slice(0, 12) : '';
+    const status = String(overview.status || 'unknown').replace(/_/g, ' ');
+    const parts = [
+        `<b>last self-improvement:</b> ${escapeHtml(status)}`,
+        escapeHtml(when),
+        escapeHtml(overview.model || ''),
+        `thinking ${escapeHtml(thinking.requested || '')}`,
+        `${escapeHtml(overview.feedback_count || 0)} feedback`,
+        `guidance v${escapeHtml(guidance.version || 0)}${hash ? ' · ' + escapeHtml(hash) : ''}`,
+        `+${escapeHtml(diff.added || 0)} ~${escapeHtml(diff.updated || 0)} -${escapeHtml(diff.retired || 0)}`,
+    ];
+    return `<div class="history-meta self-improvement-overview">${parts.join(' · ')}</div>`;
+}
+
+async function loadSelfImprovementOverview() {
+    const container = document.getElementById('selfImprovementOverview');
+    if (!container) return;
+    try {
+        const response = await fetch('/self_improvement/last_run');
+        const overview = await response.json();
+        container.innerHTML = selfImprovementOverviewHtml(overview);
+    } catch (err) {
+        container.innerHTML = `<div class="log-error">${escapeHtml('error loading self-improvement overview: ' + err)}</div>`;
+    }
+}
+
 async function loadPlaylistHistory() {
     const container = document.getElementById('historyList');
     if (!container) return;
+    await loadSelfImprovementOverview();
     try {
         const resp = await fetch('/playlist_history');
         const entries = await resp.json();
@@ -985,6 +1056,13 @@ document.querySelector('a[href="#historyTab"]')?.addEventListener('click', funct
     setTimeout(loadPlaylistHistory, 100);
 });
 
+if (typeof setInterval === 'function') {
+    setInterval(() => {
+        const tab = document.getElementById('historyTab');
+        if (tab && tab.classList.contains('show')) loadSelfImprovementOverview();
+    }, 30000);
+}
+
 // Check auth status on page load if we're on the library tab
 document.addEventListener('DOMContentLoaded', function() {
     // Initialize LLM configuration on page load
@@ -994,6 +1072,12 @@ document.addEventListener('DOMContentLoaded', function() {
             const llmModelSelect = document.getElementById('llmModelSelect');
             currentLlmProvider = llmModeSelect.value || currentLlmProvider;
             currentLlmModel = llmModelSelect ? llmModelSelect.value : '';
+            const selfProviderSelect = document.getElementById('selfImprovementProvider');
+            const selfModelSelect = document.getElementById('selfImprovementModel');
+            const selfFollow = document.getElementById('selfImprovementFollowMain');
+            if (selfProviderSelect) currentSelfProvider = selfProviderSelect.value || currentSelfProvider;
+            if (selfModelSelect) currentSelfModel = selfModelSelect.value || '';
+            syncSelfImprovementFollowMain();
             toggleApiConfig(currentLlmProvider);
 
             try {
@@ -1021,11 +1105,35 @@ document.addEventListener('DOMContentLoaded', function() {
                 } else if (embeddingProvider === 'openai' && config.openai) {
                     currentEmbeddingModel = config.openai.embedding_model || '';
                 }
+                if (config.llm && selfProviderSelect) {
+                    if (config.llm.self_improvement_provider) {
+                        currentSelfProvider = config.llm.self_improvement_provider;
+                        selfProviderSelect.value = currentSelfProvider;
+                    }
+                    if (config.llm.self_improvement_model !== undefined) {
+                        currentSelfModel = config.llm.self_improvement_model || '';
+                    }
+                    if (selfFollow && config.llm.self_improvement_follow_main !== undefined) {
+                        selfFollow.checked = config.llm.self_improvement_follow_main === 'on' || config.llm.self_improvement_follow_main === true;
+                    }
+                    const selfThinking = document.getElementById('selfImprovementThinking');
+                    if (selfThinking && config.llm.self_improvement_thinking !== undefined) {
+                        selfThinking.value = config.llm.self_improvement_thinking;
+                    }
+                    syncSelfImprovementFollowMain(true);
+                }
                 await fetchModels(currentLlmProvider);
+                if (selfProviderSelect && !(selfFollow && selfFollow.checked)) {
+                    await fetchSelfImprovementModels(currentSelfProvider, currentSelfModel);
+                }
                 await fetchEmbeddingModels(currentLlmProvider);
             } catch (error) {
                 console.error('Error initializing LLM config:', error);
+                syncSelfImprovementFollowMain(true);
                 await fetchModels(currentLlmProvider);
+                if (selfProviderSelect && !(selfFollow && selfFollow.checked)) {
+                    await fetchSelfImprovementModels(currentSelfProvider, currentSelfModel);
+                }
                 await fetchEmbeddingModels(currentLlmProvider);
             }
         }

@@ -78,9 +78,11 @@ class SelfImprovementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config_path, history_path, guidance_path = self.write_inputs(tmp)
             history_before = history_path.read_bytes()
+            last_run_path = Path(str(guidance_path) + ".last_run.json")
             response = '{"rules":[{"text":"prefer jazz","sources":["run-1"]}]}'
             with patch.object(job.llm_client, "chat", return_value=response) as chat:
-                report = job.perform(str(config_path), str(history_path), str(guidance_path), apply=False)
+                report = job.run("review", str(config_path), str(history_path), str(guidance_path))
+                self.assertFalse(last_run_path.exists())
                 self.assertFalse(report["applied"])
                 self.assertFalse(guidance_path.exists())
                 self.assertFalse(Path(str(history_path) + ".lock").exists())
@@ -94,6 +96,7 @@ class SelfImprovementTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     job.run("apply", str(config_path), str(history_path), str(guidance_path), approved_report_hash="0" * 64)
                 self.assertFalse(guidance_path.exists())
+                self.assertEqual(job.read_last_run(str(last_run_path))["status"], "error")
 
                 applied = job.run(
                     "apply", str(config_path), str(history_path), str(guidance_path),
@@ -103,12 +106,21 @@ class SelfImprovementTests(unittest.TestCase):
                 saved = json.loads(guidance_path.read_text())
                 self.assertEqual(saved["guidance_version"], 1)
                 self.assertEqual(saved["processed"]["run-1"], job.text_hash("more jazz please"))
+                overview = job.read_last_run(str(last_run_path))
+                self.assertEqual(overview["status"], "ok")
+                self.assertEqual(overview["mode"], "apply")
+                self.assertTrue(overview["applied"])
+                self.assertEqual(overview["sources"], ["run-1"])
+                self.assertEqual(overview["diff"]["added"], 1)
+                self.assertNotIn("rules", overview)
                 guidance_before = guidance_path.read_bytes()
+                overview_before = last_run_path.read_bytes()
                 chat.reset_mock()
                 no_feedback = job.perform(str(config_path), str(history_path), str(guidance_path), apply=False)
                 self.assertEqual(no_feedback["status"], "no_feedback")
                 self.assertEqual(no_feedback["diff"]["added"], [])
                 self.assertEqual(guidance_path.read_bytes(), guidance_before)
+                self.assertEqual(last_run_path.read_bytes(), overview_before)
                 chat.assert_not_called()
 
     def test_corrupt_guidance_falls_back_but_apply_does_not_replace_it(self):

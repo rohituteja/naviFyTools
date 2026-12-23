@@ -122,6 +122,46 @@ class LLMConfigTests(unittest.TestCase):
         self.assertEqual(payload["options"], {"num_predict": 42})
         self.assertNotIn("response_format", payload)
 
+    def test_self_improvement_defaults_and_form_round_trip(self):
+        config = self.config()
+        defaults = llm_config.public_self_improvement_defaults(config)
+        self.assertTrue(defaults["follow_main"])
+        self.assertEqual(defaults["provider"], "stinkyserver")
+        self.assertEqual(defaults["thinking"], "on")
+
+        updated = llm_config.update_from_form(config, {"llm": {
+            "self_improvement_follow_main": "off",
+            "self_improvement_provider": "ollama",
+            "self_improvement_model": "llama3",
+            "self_improvement_thinking": "off",
+        }})
+        self.assertEqual(updated["naviDJ"]["selfImprovement"]["model"], "ollama/llama3")
+        self.assertEqual(updated["naviDJ"]["selfImprovement"]["thinking"], "off")
+        self.assertEqual(updated["agents"]["defaults"]["model"]["primary"], "stinkyserver/qwen")
+        self.assertFalse(updated["naviDJ"]["thinking_enabled"])
+        defaults = llm_config.public_self_improvement_defaults(updated)
+        self.assertFalse(defaults["follow_main"])
+        self.assertEqual((defaults["provider"], defaults["model"]), ("ollama", "llama3"))
+
+        llm_config.update_from_form(updated, {"llm": {
+            "self_improvement_follow_main": "on", "self_improvement_thinking": "on",
+        }})
+        self.assertIsNone(updated["naviDJ"]["selfImprovement"]["model"])
+        self.assertEqual(updated["agents"]["defaults"]["model"]["primary"], "stinkyserver/qwen")
+        with self.assertRaises(ValueError):
+            llm_config.update_from_form(updated, {"llm": {"self_improvement_thinking": "max"}})
+        with self.assertRaises(ValueError):
+            llm_config.update_from_form(updated, {"llm": {
+                "self_improvement_provider": "missing", "self_improvement_model": "other",
+            }})
+
+    def test_invalid_self_improvement_defaults_do_not_break_dj_defaults(self):
+        config = self.config()
+        config["naviDJ"]["selfImprovement"] = {"model": "missing/model", "thinking": "on"}
+        safe = llm_config.public_self_improvement_defaults(config)
+        self.assertIn("error", safe)
+        self.assertEqual(llm_config.public_defaults(config)["model"], "qwen")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ from werkzeug.utils import secure_filename
 import music_processing
 import run_history
 import llm_config
+import navidj_self_improve
 from ollama_utils import normalize_ollama_url
 
 app = Flask(__name__)
@@ -53,6 +54,7 @@ dj_processes = {}
 # Shared by web and CLI processes; run_history handles cross-process locking.
 HISTORY_FILE = run_history.DEFAULT_FILE
 HISTORY_MAX = run_history.HISTORY_MAX
+LAST_RUN_FILE = navidj_self_improve.DEFAULT_LAST_RUN
 
 
 def read_history():
@@ -68,7 +70,8 @@ def write_history(history):
 # overwritten on save if the submitted value is non-blank.
 SECRET_KEY_NAMES = {"openai_key", "api_key", "password", "client_secret"}
 # Generation defaults live in llm_config.json; these INI keys are left untouched.
-JSON_LLM_KEYS = llm_config.GENERATION_KEYS | {"mode"}
+JSON_LLM_KEYS = llm_config.GENERATION_KEYS | llm_config.SELF_IMPROVEMENT_FORM_KEYS | {"mode"}
+INTERNAL_CONFIG_SECTIONS = {"stinkyembed", "stinky nano", "stinky-nano", "stinkyserver-nano"}
 
 
 def is_secret_key(key):
@@ -104,6 +107,8 @@ def masked_secrets():
     masked = configparser.ConfigParser(interpolation=None)
     flags = {}
     for section in secrets.sections():
+        if section in INTERNAL_CONFIG_SECTIONS or secrets.get(section, "role", fallback="").lower() == "embedding":
+            continue
         masked.add_section(section)
         for key, value in secrets[section].items():
             if is_secret_key(key):
@@ -354,6 +359,7 @@ def index():
         'index.html', config=config, secret_flags=secret_flags,
         providers=list_providers(llm), provider_ids=list(llm_config.provider_map(llm)),
         llm_defaults=llm_config.public_defaults(llm),
+        self_improvement_defaults=llm_config.public_self_improvement_defaults(llm),
     )
 
 @app.route('/update_config', methods=['POST'])
@@ -364,9 +370,10 @@ def update_config():
         providers = llm_config.provider_map(llm)
         llm_form = {}
         submitted_llm = data.get('llm') or {}
+        json_keys = llm_config.GENERATION_KEYS | llm_config.SELF_IMPROVEMENT_FORM_KEYS
         generation_values = {
             key: value for key, value in submitted_llm.items()
-            if key in llm_config.GENERATION_KEYS
+            if key in json_keys
         }
         if generation_values:
             llm_form['llm'] = generation_values
@@ -388,7 +395,7 @@ def update_config():
             if section == 'llm':
                 fields = {
                     key: value for key, value in fields.items()
-                    if key not in llm_config.GENERATION_KEYS and key != 'mode'
+                    if key not in json_keys and key != 'mode'
                 }
                 if not fields:
                     continue
@@ -531,6 +538,17 @@ def cancel_dj(task_id):
     if q:
         q.put("ERROR: Run cancelled by user.")
     return jsonify({"status": "cancelled"})
+
+
+@app.route('/self_improvement/last_run')
+def self_improvement_last_run():
+    try:
+        overview = navidj_self_improve.read_last_run(LAST_RUN_FILE)
+    except (OSError, ValueError):
+        return jsonify({"status": "error", "error": "Could not read last self-improvement run"}), 500
+    if overview is None:
+        return jsonify({"status": "no_runs"})
+    return jsonify(overview)
 
 
 @app.route('/playlist_history')
@@ -916,6 +934,15 @@ def get_config():
             "picker_max_tokens": str(defaults["picker_max_tokens"]),
             "metadata_max_tokens": str(defaults["metadata_max_tokens"]),
         })
+        self_defaults = llm_config.public_self_improvement_defaults(llm)
+        result["llm"].update({
+            "self_improvement_provider": self_defaults["provider"],
+            "self_improvement_model": self_defaults["model"],
+            "self_improvement_follow_main": "on" if self_defaults["follow_main"] else "off",
+            "self_improvement_thinking": self_defaults["thinking"],
+        })
+        if self_defaults.get("error"):
+            result["_self_improvement_error"] = self_defaults["error"]
         result["_llm_providers"] = list_providers(llm)
     except Exception as e:
         result["_llm_error"] = str(e)

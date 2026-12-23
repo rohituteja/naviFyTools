@@ -131,3 +131,36 @@ test('history latest strip labels manual, cron, and auto runs', () => {
     assert.match(html, /web\/manual/);
     assert.match(html, /Daily Mix/);
 });
+
+test('follow main toggles independent picker disabled state', () => {
+    const page = settingsPage(() => []);
+    for (const id of ['selfImprovementFollowMain', 'selfImprovementProvider', 'selfImprovementModel']) {
+        page.elements[id] = page.context.document.createElement('div');
+    }
+    const follow = page.elements.selfImprovementFollowMain;
+    follow.checked = true;
+    vm.runInContext('syncSelfImprovementFollowMain(true)', page.context);
+    assert.equal(page.elements.selfImprovementProvider.disabled, true);
+    assert.equal(page.elements.selfImprovementModel.disabled, true);
+    follow.checked = false;
+    vm.runInContext('syncSelfImprovementFollowMain(true)', page.context);
+    assert.equal(page.elements.selfImprovementProvider.disabled, false);
+    assert.equal(page.elements.selfImprovementModel.disabled, false);
+});
+
+test('self improvement overview renders latest run summary', () => {
+    const page = settingsPage(() => []);
+    const overview = {
+        status: 'ok', run_at: '2026-12-23T00:00:00Z', model: 'provider/model',
+        thinking: { requested: 'on' }, feedback_count: 2,
+        guidance: { version: 3, hash: 'abcdef123456' },
+        diff: { added: 1, updated: 2, retired: 0 },
+    };
+    const html = vm.runInContext(`selfImprovementOverviewHtml(${JSON.stringify(overview)})`, page.context);
+    assert.match(html, /last self-improvement/);
+    assert.match(html, /provider\/model/);
+    assert.match(html, /guidance v3/);
+    assert.match(html, /\+1 ~2 -0/);
+    const empty = vm.runInContext("selfImprovementOverviewHtml({status: 'no_runs'})", page.context);
+    assert.match(empty, /no self-improvement runs/);
+});

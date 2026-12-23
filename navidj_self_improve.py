@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -23,6 +24,8 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG = llm_config.CONFIG_FILE
 DEFAULT_HISTORY = run_history.DEFAULT_FILE
 DEFAULT_GUIDANCE = navidj_guidance.GUIDANCE_FILE
+DEFAULT_LAST_RUN = os.path.join(APP_DIR, "navidj_self_improve_last_run.json")
+LAST_RUN_SCHEMA = 1
 MAX_FEEDBACK_ITEMS = 10
 MAX_FEEDBACK_CHARS = 1000
 MAX_PROMPT_CHARS = 500
@@ -44,6 +47,106 @@ def report_hash(report):
     payload = {key: value for key, value in report.items() if key != "applied"}
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _safe_error(exc):
+    if isinstance(exc, (ValueError, OSError, llm_client.ChatError)):
+        return str(exc)[:300]
+    return type(exc).__name__
+
+
+def _diff_count(value):
+    if isinstance(value, list):
+        return len(value)
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def last_run_overview(report=None, mode="apply", error=None, now=None):
+    """Build a bounded, browser-safe overview without raw feedback or rules."""
+    report = report if isinstance(report, dict) else {}
+    diff = report.get("diff") if isinstance(report.get("diff"), dict) else {}
+    guidance = report.get("guidance") if isinstance(report.get("guidance"), dict) else {}
+    thinking = report.get("thinking") if isinstance(report.get("thinking"), dict) else {}
+    sources = report.get("sources") if isinstance(report.get("sources"), list) else []
+    try:
+        feedback_count = max(0, int(report.get("feedback_count") or 0))
+    except (TypeError, ValueError):
+        feedback_count = 0
+    overview = {
+        "schema_version": LAST_RUN_SCHEMA,
+        "run_at": (now or datetime.now(timezone.utc)).isoformat(),
+        "mode": mode,
+        "status": "error" if error is not None else str(report.get("status") or "ok"),
+        "model": str(report.get("model") or "")[:200],
+        "thinking": {
+            "requested": str(thinking.get("requested") or "")[:50],
+            "mode": str(thinking.get("mode") or "")[:50],
+            "enabled": thinking.get("enabled") is True,
+            "level": thinking.get("level") if isinstance(thinking.get("level"), (str, int, float, bool)) or thinking.get("level") is None else None,
+        },
+        "feedback_count": feedback_count,
+        "sources": [str(source)[:200] for source in sources[:MAX_FEEDBACK_ITEMS]],
+        "guidance": {
+            "version": guidance.get("version", 0),
+            "hash": str(guidance.get("hash") or "")[:100],
+        },
+        "diff": {key: _diff_count(diff.get(key)) for key in ("added", "updated", "retired", "unchanged")},
+        "applied": report.get("applied") is True,
+    }
+    if error is not None:
+        overview["error"] = _safe_error(error)
+    return overview
+
+
+def write_last_run(path, report=None, mode="apply", error=None, now=None):
+    """Atomically save the latest apply/cron overview."""
+    overview = last_run_overview(report, mode=mode, error=error, now=now)
+    path = os.fspath(path)
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".navidj-self-improve-last-run-", dir=directory, text=True)
+    try:
+        with os.fdopen(fd, "w") as file:
+            json.dump(overview, file, indent=2, ensure_ascii=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return overview
+
+
+def read_last_run(path=DEFAULT_LAST_RUN):
+    try:
+        with open(path) as file:
+            overview = json.load(file)
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("Could not read last self-improvement run") from exc
+    if not isinstance(overview, dict) or overview.get("schema_version") != LAST_RUN_SCHEMA:
+        raise ValueError("Invalid last self-improvement run")
+    return overview
+
+
+def _record_last_run_safely(path, report=None, error=None):
+    try:
+        write_last_run(path, report=report, error=error)
+    except Exception as exc:
+        print(f"WARNING: Could not save self-improvement overview ({type(exc).__name__}).", file=sys.stderr)
+
+
+def _last_run_path(guidance_path):
+    guidance_path = os.fspath(guidance_path)
+    if os.path.abspath(guidance_path) == os.path.abspath(DEFAULT_GUIDANCE):
+        return DEFAULT_LAST_RUN
+    return guidance_path + ".last_run.json"
 
 
 def _sort_time(value):
@@ -229,10 +332,17 @@ def apply_lock(path):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def run(mode, config_path=DEFAULT_CONFIG, history_path=DEFAULT_HISTORY, guidance_path=DEFAULT_GUIDANCE, approved_report_hash=None):
+def run(mode, config_path=DEFAULT_CONFIG, history_path=DEFAULT_HISTORY, guidance_path=DEFAULT_GUIDANCE, approved_report_hash=None, last_run_path=None):
     if mode == "apply":
-        with apply_lock(guidance_path):
-            return perform(config_path, history_path, guidance_path, apply=True, approved_report_hash=approved_report_hash)
+        last_run_path = last_run_path or _last_run_path(guidance_path)
+        try:
+            with apply_lock(guidance_path):
+                report = perform(config_path, history_path, guidance_path, apply=True, approved_report_hash=approved_report_hash)
+        except Exception as exc:
+            _record_last_run_safely(last_run_path, error=exc)
+            raise
+        _record_last_run_safely(last_run_path, report=report)
+        return report
     return perform(config_path, history_path, guidance_path, apply=False, approved_report_hash=approved_report_hash)
 
 
