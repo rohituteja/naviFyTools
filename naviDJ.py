@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 
 import run_history
 import llm_config
+import navidj_guidance
 from ollama_utils import normalize_ollama_url
 
 from tqdm import tqdm
@@ -70,6 +71,7 @@ DEFAULT_EMBED_BASE = secrets.get("ollama", "embed_base", fallback=None)  # 2026-
 DEFAULT_OLLAMA_API_KEY = secrets.get("ollama", "api_key", fallback=None) or "ollama"
 
 LLM_CONFIG_FILE = llm_config.CONFIG_FILE
+GUIDANCE_FILE = navidj_guidance.GUIDANCE_FILE
 
 
 # Read saved JSON defaults at import for CLI defaults. configure_llm reloads
@@ -1086,6 +1088,7 @@ def generate_playlist_single_call(
     explicit_genres: list[str] = None,
     mode: str = "default",
     era_range: tuple[int, int] = None,
+    guidance: dict | None = None,
 ) -> list[dict]:
     """
     Generate playlist with a single LLM call.
@@ -1136,6 +1139,9 @@ def generate_playlist_single_call(
         else ""
     )
 
+    guidance_block = navidj_guidance.render_for_prompt(guidance) if guidance else ""
+    if guidance_block:
+        guidance_block += "\n"
     system_msg = {
         "role": "system",
         "content": (
@@ -1150,8 +1156,10 @@ def generate_playlist_single_call(
             "- Pick ONLY numbers that appear in the provided list; never repeat a number.\n"
             "- Maximize artist and album diversity.\n"
             "- Slightly prefer starred songs if they fit.\n"
+            f"{guidance_block}"
             f"{explicit_line}"
             f"{era_line}"
+            "- Explicit user requests and exclusions always override learned guidance.\n"
             "- STRICTLY return ONLY a JSON object with a single key \"picks\" whose value "
             "is an array of the selected candidate numbers (integers). Example:\n"
             '  {"picks": [3, 12, 44, 1, 27]}\n'
@@ -1220,6 +1228,7 @@ def generate_playlist_chunked(
     explicit_genres: list[str] = None,
     mode: str = "default",
     era_range: tuple[int, int] = None,
+    guidance: dict | None = None,
 ) -> list[dict]:
     """
     Generate a playlist from a candidate pool larger than one LLM call holds.
@@ -1236,6 +1245,7 @@ def generate_playlist_chunked(
         explicit_genres=explicit_genres,
         mode=mode,
         era_range=era_range,
+        guidance=guidance,
     )
     if len(filtered_songs) <= chunk_size:
         return generate_playlist_single_call(
@@ -2390,6 +2400,9 @@ def _main_impl(args):
         print("Prompt required - exiting.")
         return
 
+    guidance = navidj_guidance.load_for_generation(GUIDANCE_FILE)
+    print(f"[GUIDANCE] version={guidance['guidance_version']} hash={navidj_guidance.guidance_hash(guidance)}")
+
     print("=== NaviDJ - AI Playlist Generator ===")
     print("=" * 60)
     print(f"Using LLM backend: {LLM_PROVIDER} ({LLM_API}, model: {LLM_MODEL})")
@@ -2702,6 +2715,7 @@ def _main_impl(args):
         explicit_genres=explicit_genres,
         mode=mode,
         era_range=era_range,
+        guidance=guidance,
     )
     print(
         f"Final playlist generated: {len(playlist_items)} tracks ({time.time() - start_t:.1f}s)"

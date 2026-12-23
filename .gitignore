@@ -17,6 +17,9 @@ venv/
 secrets.txt*
 llm_config.json
 .llm-config-*
+navidj_guidance.json
+navidj_guidance.json.lock
+.navidj-guidance-*
 
 # Local agent tooling, notes, one-off scripts
 .agents/

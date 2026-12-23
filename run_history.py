@@ -13,9 +13,12 @@ DEFAULT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playlis
 
 
 @contextmanager
-def _locked(path, exclusive=True):
+def _locked(path, exclusive=True, create=True):
     lock_path = path + ".lock"
-    with open(lock_path, "a+") as lock:
+    if not create and not os.path.exists(lock_path):
+        yield
+        return
+    with open(lock_path, "a+" if create else "r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
             yield
@@ -48,11 +51,13 @@ def _write_unlocked(path, history):
             os.unlink(temporary)
 
 
-def read(path=DEFAULT_FILE):
-    with _locked(path, exclusive=False):
+def read(path=DEFAULT_FILE, strict=False, create_lock=True):
+    with _locked(path, exclusive=False, create=create_lock):
         try:
             return _read_unlocked(path)
         except json.JSONDecodeError:
+            if strict:
+                raise
             return []
 
 

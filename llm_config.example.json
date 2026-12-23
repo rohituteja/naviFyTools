@@ -30,6 +30,10 @@
     "chunk_size": 200,
     "thinking_enabled": false,
     "picker_max_tokens": 800,
-    "metadata_max_tokens": 600
+    "metadata_max_tokens": 600,
+    "selfImprovement": {
+      "model": "stinkyserver/qwen4-35b-a3b",
+      "thinking": "on"
+    }
   }
 }

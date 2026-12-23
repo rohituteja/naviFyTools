@@ -121,6 +121,33 @@ SCOPE = user-read-private user-read-playback-state user-library-read user-librar
    provider. Relative Spotify `CACHE_PATH` values resolve against the repository
    directory in both the web app and Library Porter; absolute paths are kept unchanged.
 
+### Nightly naviDJ self-improvement
+
+`navidj_self_improve.py` reads saved feedback from `playlist_history.json` and
+uses an isolated provider chat client; it does not import naviDJ globals,
+contact Subsonic, or use embeddings. It processes all unprocessed nonempty
+feedback newest first (bounded per run), with prompt and compact track context.
+
+- `python3 navidj_self_improve.py --review` is read-only locally: it prints the
+  proposed guidance, exact diff, source run IDs, model, and thinking selection.
+- `--apply` atomically writes `navidj_guidance.json` only after that report has
+  been reviewed and approved. The guidance file, lock, and temporary files are
+  ignored by git. Corrupt guidance disables guidance for generation but makes
+  apply fail without replacing the corrupt file.
+- `naviDJ.selfImprovement.model` is independent of the main DJ model. Omit it or
+  set it to `null` to follow the main selection; an explicitly saved provider/model
+  must exist and invalid selections fail without fallback. `thinking` defaults to
+  `on`; boolean mode is used without level metadata, while explicit levels require
+  saved capability/map metadata and fail when unsupported.
+- Guidance is injected only into picker prompts as soft suggestions. Explicit
+  prompts and exclusions win; candidate filtering is unchanged.
+
+Cron is not enabled by this change. After review approval, configure the runtime
+user with read/write access to history, guidance, and their locks. Target midnight
+Central (`America/Chicago`, `0 0 * * *`) and verify the scheduler's `CRON_TZ`/timezone
+and runtime permissions before enabling it. No live playlist generation is part of
+the self-improvement job.
+
 - **Get your API keys:**
   - [OpenAI API key](https://platform.openai.com/account/api-keys)
   - [Spotify Developer credentials](https://developer.spotify.com/dashboard/applications) (see setup guide below)
@@ -361,7 +388,7 @@ Run isolated checks without writing to music services:
 
 ```bash
 python test_naviDJ.py
-python -m unittest -v test_run_history test_llm_config
+python -m unittest -v test_run_history test_llm_config test_navidj_self_improve
 node --test test_app.js
 python -m unittest -v test_music_processing
 ```

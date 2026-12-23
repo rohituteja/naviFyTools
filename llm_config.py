@@ -86,21 +86,27 @@ def legacy_config(secrets):
     }
 
 
-def load_config(path=None, secrets=None):
-    """Load JSON, or convert legacy INI when the JSON file does not exist."""
+def load_json_config(path=None):
+    """Load generation JSON without reading INI secrets or embeddings."""
     path = _path(path)
     try:
         with open(path) as file:
             config = json.load(file)
-    except FileNotFoundError:
-        if secrets is None:
-            secrets = _read_ini()
-        return legacy_config(secrets)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid LLM JSON config {path}: {exc.msg}") from None
     if not isinstance(config, dict):
         raise ValueError("LLM JSON config must be an object")
     return config
+
+
+def load_config(path=None, secrets=None):
+    """Load JSON, or convert legacy INI when the JSON file does not exist."""
+    try:
+        return load_json_config(path)
+    except FileNotFoundError:
+        if secrets is None:
+            secrets = _read_ini()
+        return legacy_config(secrets)
 
 
 def write_config(config, path=None):
@@ -221,6 +227,119 @@ def _model_ids(payload):
             model = None
         if model and model not in result:
             result.append(str(model))
+    return result
+
+
+def model_metadata(config, provider_id, model_id):
+    """Return saved model metadata, or an empty object when not advertised."""
+    provider = provider_map(config).get(provider_id)
+    if not provider:
+        raise ValueError(f"Unknown generation provider '{provider_id}'")
+    for item in provider.get("models", []) or []:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id") or item.get("name") or item.get("model")
+        if str(item_id or "") == model_id:
+            return item
+    return {}
+
+
+def self_improvement_selection(config):
+    """Resolve independent self-improvement model without changing DJ defaults."""
+    defaults = config.get("naviDJ", {})
+    if not isinstance(defaults, dict):
+        raise ValueError("naviDJ config must be an object")
+    values = defaults.get("selfImprovement", {})
+    if not isinstance(values, dict):
+        raise ValueError("naviDJ.selfImprovement must be an object")
+    main_provider, main_model = selection(config)
+    ref = values.get("model")
+    if isinstance(ref, dict):
+        if set(ref) != {"primary"} or not isinstance(ref.get("primary"), str):
+            raise ValueError("naviDJ.selfImprovement.model must be provider/model")
+        ref = ref["primary"]
+    if ref is not None and not isinstance(ref, str):
+        raise ValueError("naviDJ.selfImprovement.model must be provider/model")
+    explicit = bool(ref and ref.strip())
+    if explicit:
+        provider, separator, model = ref.partition("/")
+        if not separator:
+            raise ValueError("naviDJ.selfImprovement.model must be provider/model")
+    else:
+        provider, model = main_provider, main_model
+    provider, model = provider.strip(), model.strip()
+    if not provider or not model:
+        raise ValueError("Self-improvement provider/model is required")
+    providers = provider_map(config)
+    if provider not in providers:
+        raise ValueError(f"Unknown self-improvement provider '{provider}'")
+    if explicit and model not in _model_ids(providers[provider].get("models", [])):
+        raise ValueError(f"Self-improvement model '{provider}/{model}' is not saved in models.providers")
+    return provider, model, values, explicit
+
+
+def resolve_self_thinking(config, provider_id, model_id, requested="on"):
+    """Resolve feature thinking request against saved model capabilities.
+
+    Boolean mode is used when no level metadata exists. Explicit levels require
+    a valid capability/map and never silently degrade to a different setting.
+    """
+    if isinstance(requested, bool):
+        requested = "on" if requested else "off"
+    value = str(requested or "on").strip().lower()
+    aliases = {"true": "on", "yes": "on", "enabled": "on", "false": "off", "no": "off", "disabled": "off"}
+    value = aliases.get(value, value)
+    metadata = model_metadata(config, provider_id, model_id)
+    compat = metadata.get("compat", {}) if isinstance(metadata, dict) else {}
+    if not isinstance(compat, dict):
+        compat = {}
+    supported = compat.get("supportedReasoningEfforts", [])
+    supported = [str(item).strip().lower() for item in supported if isinstance(item, (str, int, float)) and not isinstance(item, bool)] if isinstance(supported, list) else []
+    effort_map = compat.get("reasoningEffortMap", {})
+    if not isinstance(effort_map, dict):
+        effort_map = {}
+    effort_map = {
+        str(key).strip().lower(): str(val).strip().lower()
+        for key, val in effort_map.items()
+        if isinstance(val, (str, int, float)) and not isinstance(val, bool)
+    }
+    result = {
+        "requested": value,
+        "enabled": value not in {"off", "none", "false", "0"},
+        "mode": "boolean",
+        "level": None,
+        "model": metadata,
+    }
+    off_values = {"off", "none", "false", "0"}
+
+    if value in off_values:
+        mapped = effort_map.get("off", effort_map.get("none"))
+        if mapped and mapped not in {"off", "none"}:
+            raise ValueError(f"Model {provider_id}/{model_id} cannot disable thinking at this level")
+        if mapped and supported and mapped not in supported:
+            raise ValueError(f"Model {provider_id}/{model_id} does not advertise thinking-off support")
+        return result
+
+    if value in {"on", "default"}:
+        mapped = effort_map.get("max")
+        if mapped is None and "max" in supported:
+            mapped = "max"
+        if mapped and mapped not in off_values and (not supported or mapped in supported):
+            result.update({"mode": "level", "level": mapped, "enabled": True})
+            provider = provider_map(config)[provider_id]
+            if normalize_api(provider.get("api", "openai-completions")) == "ollama":
+                result.update({"mode": "boolean", "level": None})
+        return result
+
+    if value not in effort_map and value not in supported:
+        raise ValueError(f"Thinking level '{value}' is not supported by model {provider_id}/{model_id} metadata")
+    mapped = effort_map.get(value, value)
+    if supported and mapped not in supported:
+        raise ValueError(f"Thinking level '{value}' maps to unsupported value '{mapped}' for {provider_id}/{model_id}")
+    if mapped in off_values:
+        result.update({"enabled": False, "mode": "boolean", "level": None})
+    else:
+        result.update({"enabled": True, "mode": "level", "level": mapped})
     return result
 
 
