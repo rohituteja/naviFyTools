@@ -520,12 +520,14 @@ def test_spotify_cache_paths_match_from_another_directory():
                         patch("app.SpotifyOAuth") as web_oauth:
                     app.get_spotify_oauth()
                     assert web_oauth.call_args.kwargs["cache_path"] == expected
-                # Import the porter without triggering its real OAuth login.
+                # Auth is lazy now: import must not trigger OAuth; authenticate_spotify does.
                 with patch("configparser.ConfigParser", return_value=cfg), \
                         patch.object(cfg, "read"), \
                         patch("spotipy.oauth2.SpotifyOAuth", return_value=oauth) as cli_oauth, \
                         patch("spotipy.Spotify"), patch("builtins.input", side_effect=AssertionError("unexpected login")):
                     porter = runpy.run_path(os.path.join(repo, "portLibrary.py"))
+                    assert cli_oauth.call_args is None
+                    porter["authenticate_spotify"]()
                 assert porter["SPOTIFY_CACHE_PATH"] == expected
                 assert cli_oauth.call_args.kwargs["cache_path"] == expected
         finally:

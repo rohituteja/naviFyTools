@@ -1,6 +1,6 @@
 # Core dependencies for tools
 openai
-spotipy
+spotipy==2.26.1
 requests
 tqdm
 rapidfuzz
