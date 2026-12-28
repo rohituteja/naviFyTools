@@ -813,6 +813,8 @@ def create_or_update_subsonic_playlist(playlist_name, song_ids, description):
         ok = True
         if new_ids:
             ok = _subsonic_add_songs(pl_id, new_ids, playlist_name)
+            if ok:
+                cleanup_subsonic_playlist_duplicates(playlist_name, pl_id)
         else:
             print(f"  (no new songs to add to existing playlist '{playlist_name}'; leaving contents untouched)")
 
@@ -843,6 +845,8 @@ def create_or_update_subsonic_playlist(playlist_name, song_ids, description):
         ok = True
         if new_id and rest:
             ok = _subsonic_add_songs(new_id, rest, playlist_name)
+        if new_id and ok:
+            cleanup_subsonic_playlist_duplicates(playlist_name, new_id)
         if new_id:
             comment_resp = requests.get(
                 f"{SUBSONIC_BASE_URL}/updatePlaylist",
