@@ -282,6 +282,30 @@ class PorterPlaylistTests(unittest.TestCase):
             "spotify:local:x", "spotify:local:x",
         ])
 
+    def test_duplicate_planner_dedupes_same_isrc_different_ids(self):
+        p = self.porter
+        item1 = track_item("a", "Song - Remastered 2011", ["Artist"])
+        item1["track"]["external_ids"] = {"isrc": "US123"}
+        item2 = track_item("b", "Song - Remastered 2011", ["Artist"])
+        item2["track"]["external_ids"] = {"isrc": "US123"}
+        parsed = p.parse_playlist_items([item1, item2])
+        plan = p.plan_duplicate_removals(parsed)
+        self.assertEqual(plan["remove"], {"spotify:track:b": [1]})
+        self.assertEqual([e["track"]["id"] for e in plan["keep"]], ["a"])
+        self.assertEqual(plan["suspects"], [])
+
+    def test_subsonic_duplicate_planner_keeps_first_id_and_isrc(self):
+        p = self.porter
+        entries = [
+            {"position": 0, "id": "1", "title": "A", "artist": "X", "duration_ms": 1000, "isrc": "US1"},
+            {"position": 1, "id": "1", "title": "A", "artist": "X", "duration_ms": 1000, "isrc": "US1"},
+            {"position": 2, "id": "2", "title": "A (Remastered 2020)", "artist": "X", "duration_ms": 1000, "isrc": "US1"},
+            {"position": 3, "id": "3", "title": "B", "artist": "Y", "duration_ms": 1000, "isrc": "US2"},
+        ]
+        plan = p.plan_subsonic_duplicate_removals(entries)
+        self.assertEqual(plan["remove_indexes"], [1, 2])
+        self.assertEqual([e["id"] for e in plan["keep"]], ["1", "3"])
+
     def test_cleanup_positions_re_reads_and_preserves_order(self):
         p = self.porter
         items = [track_item("a", "A", ["Artist"]), track_item("b", "B", ["Artist"])]
@@ -451,7 +475,7 @@ class PorterPlaylistTests(unittest.TestCase):
             '<entry id="s2" title="B" artist="Artist" duration="200"/>'
             '</playlist></subsonic-response>'
         )
-        with patch.object(p, "_check_subsonic_response", side_effect=[root, pl_root]):
+        with patch.object(p, "_check_subsonic_response", side_effect=[root, pl_root, pl_root]):
             with patch("requests.get", return_value=get_resp):
                 report = p.sync_playlists_to_spotify(dry_run=True)
         entry = report["playlists"][0]

@@ -10,6 +10,7 @@ Usage:
 If arguments are omitted, the script will prompt for them interactively.
 """
 
+import io
 import os
 import sys
 import configparser
@@ -25,6 +26,7 @@ from urllib3.util.retry import Retry
 import xml.etree.ElementTree as ET
 import argparse
 from rapidfuzz import fuzz
+from PIL import Image
 import re
 import unicodedata
 from tqdm import tqdm, trange
@@ -485,7 +487,23 @@ def _fetch_playlist_image(image_url):
             chunks.append(chunk)
     if not chunks:
         raise ValueError("playlist image is empty")
-    return b"".join(chunks), filename, content_type
+    try:
+        with Image.open(io.BytesIO(b"".join(chunks))) as image:
+            image.load()
+            if image.mode in ("RGBA", "LA") or (
+                image.mode == "P" and "transparency" in image.info
+            ):
+                converted = image.convert("RGBA")
+            else:
+                converted = image.convert("RGB")
+            buffer = io.BytesIO()
+            converted.save(buffer, format="PNG")
+            png_bytes = buffer.getvalue()
+    except Exception as exc:
+        raise ValueError(f"could not decode playlist image: {exc}") from exc
+    if len(png_bytes) > MAX_PLAYLIST_IMAGE_BYTES:
+        raise ValueError("converted playlist PNG exceeds 10 MB limit")
+    return png_bytes, "cover.png", "image/png"
 
 
 def set_navidrome_playlist_image(playlist_id, image_url):
@@ -517,54 +535,54 @@ def set_navidrome_playlist_image(playlist_id, image_url):
     return True
 
 
-def search_subsonic_song(song_title, artist_names):
-    """
-    Search Subsonic by normalized title and first artist; require both fuzzy-match thresholds.
-    Falls back to title-only match if normalized artist is non-alphanumeric.
-    """
-    raw_title = clean_song_title(song_title)
-    # Extract first artist; artist names don't go through the title cleaner.
-    first_artist = artist_names.split(',')[0].strip()
-    raw_artist = first_artist
-
-    # Determine if artist has alphanumeric
-    has_alnum = bool(re.search(r"[A-Za-z0-9]", raw_artist))
-
-    title_query = normalize_text(raw_title) or normalize_text(song_title)
-    artist_query = normalize_text(raw_artist)
-
-    response = requests.get(
-        f"{SUBSONIC_BASE_URL}/search3",
-        params={**SUBSONIC_AUTH_PARAMS, 'query': raw_title, 'type': 'song', 'songCount': 100},
-        timeout=HTTP_TIMEOUT,
-    )
-    root = _check_subsonic_response(response, context=f"search3 query='{raw_title}'")
-    if root is None:
+def search_subsonic_song(song_title, artist_names, duration_ms=None):
+    """Search Subsonic using the same title/artist/version guard as Spotify."""
+    cleaned_title = clean_song_title(song_title)
+    first_artist = (artist_names or "").split(',')[0].strip()
+    queries = []
+    for q in (cleaned_title, str(song_title or "")):
+        q = (q or "").strip()
+        if q and q not in queries:
+            queries.append(q)
+    if not queries:
         return None
-    ns = _xml_ns(root)
-
-    best_match = None
-    best_score = 0
-    for song in root.findall(f".//{ns}song"):
-        xml_title = normalize_text(song.get('title') or '')
-        title_score = fuzz.partial_ratio(title_query, xml_title)
-
-        if has_alnum:
-            # require artist match if valid artist present
-            xml_artist = normalize_text(song.get('artist') or '')
-            artist_score = fuzz.partial_ratio(artist_query, xml_artist)
-            if title_score > 75 and artist_score > 75:
-                avg_score = (title_score + artist_score) / 2
-                if avg_score > best_score:
-                    best_score = avg_score
-                    best_match = song
-        else:
-            # fallback: title-only
-            if title_score > 75 and title_score > best_score:
-                best_score = title_score
-                best_match = song
-
-    return best_match.get('id') if best_match is not None else None
+    for query in queries:
+        response = requests.get(
+            f"{SUBSONIC_BASE_URL}/search3",
+            params={**SUBSONIC_AUTH_PARAMS, 'query': query, 'type': 'song', 'songCount': 100},
+            timeout=HTTP_TIMEOUT,
+        )
+        root = _check_subsonic_response(response, context=f"search3 query='{query}'")
+        if root is None:
+            return None
+        ns = _xml_ns(root)
+        passing = []
+        for song in root.findall(f".//{ns}song"):
+            xml_title = song.get('title') or ''
+            title_score = title_similarity(song_title, xml_title)
+            if title_score < TITLE_MATCH_THRESHOLD:
+                continue
+            artists = [{"name": song.get('artist') or ''}]
+            artist_score = max(
+                artist_similarity(artist_names or "", artists),
+                artist_similarity(first_artist, artists),
+            )
+            if artist_score < ARTIST_MATCH_THRESHOLD:
+                continue
+            try:
+                song_ms = int(float(song.get('duration') or 0) * 1000)
+            except (TypeError, ValueError):
+                song_ms = 0
+            total = (
+                0.55 * title_score
+                + 0.35 * artist_score
+                + 0.10 * _duration_score(duration_ms, song_ms)
+            )
+            passing.append((total, song))
+        if passing:
+            passing.sort(key=lambda pair: pair[0], reverse=True)
+            return passing[0][1].get('id')
+    return None
 
 
 def get_subsonic_playlist_id(playlist_name):
@@ -616,6 +634,154 @@ def get_subsonic_playlist_song_ids(playlist_id):
     return {entry.get('id') for entry in root.findall(f".//{ns}entry") if entry.get('id')}
 
 
+def get_subsonic_playlist_entries(playlist_id):
+    response = requests.get(
+        f"{SUBSONIC_BASE_URL}/getPlaylist",
+        params={**SUBSONIC_AUTH_PARAMS, 'id': playlist_id},
+        timeout=HTTP_TIMEOUT,
+    )
+    root = _check_subsonic_response(response, context=f"getPlaylist {playlist_id}")
+    if root is None:
+        raise RuntimeError(f"could not read Subsonic playlist {playlist_id}")
+    ns = _xml_ns(root)
+    pl = root.find(f".//{ns}playlist")
+    description = (pl.get("comment") if pl is not None else "") or ""
+    entries = []
+    for index, entry in enumerate(root.findall(f".//{ns}entry")):
+        duration = entry.get("duration")
+        try:
+            duration_ms = int(float(duration) * 1000) if duration else 0
+        except (TypeError, ValueError):
+            duration_ms = 0
+        entries.append({
+            "position": index,
+            "id": entry.get("id") or "",
+            "title": entry.get("title") or "",
+            "artist": entry.get("artist") or "",
+            "album": entry.get("album") or "",
+            "duration_ms": duration_ms,
+            "isrc": (entry.findtext(f"{ns}isrc") or "").strip(),
+        })
+    return entries, description
+
+
+def plan_subsonic_duplicate_removals(entries):
+    """Keep first occurrence per song ID/ISRC; report other same-recording suspects."""
+    seen_ids = set()
+    seen_isrc = {}
+    keep = []
+    remove_indexes = []
+    suspects = []
+    by_title = {}
+    for entry in entries:
+        song_id = entry.get("id")
+        if not song_id:
+            keep.append(entry)
+            continue
+        if song_id in seen_ids:
+            remove_indexes.append(entry["position"])
+            continue
+        seen_ids.add(song_id)
+        isrc = (entry.get("isrc") or "").strip()
+        if isrc and isrc in seen_isrc:
+            remove_indexes.append(entry["position"])
+            continue
+        keep.append(entry)
+        if isrc:
+            seen_isrc[isrc] = song_id
+        key = title_key(entry.get("title") or "")
+        if key[0]:
+            for old in by_title.get(key, []):
+                if old["id"] == song_id:
+                    continue
+                if _same_recording(old, entry) or (
+                    old.get("isrc") != entry.get("isrc")
+                    and old.get("duration_ms")
+                    and entry.get("duration_ms")
+                    and abs(old["duration_ms"] - entry["duration_ms"]) <= RECORDING_DURATION_TOLERANCE_MS
+                    and artist_similarity(old.get("artist") or "", [{"name": entry.get("artist") or ""}]) >= ARTIST_MATCH_THRESHOLD
+                ):
+                    suspects.append({
+                        "positions": [old["position"], entry["position"]],
+                        "song_ids": [old.get("id"), entry.get("id")],
+                        "title": entry.get("title"),
+                        "artist": entry.get("artist"),
+                        "isrcs": [old.get("isrc"), entry.get("isrc")],
+                    })
+            by_title.setdefault(key, []).append(entry)
+    return {
+        "keep": keep,
+        "remove_indexes": remove_indexes,
+        "suspects": suspects,
+    }
+
+
+def _write_navidrome_journal(playlist_id, entries, plan):
+    try:
+        os.makedirs(JOURNAL_DIR, mode=0o700, exist_ok=True)
+        path = os.path.join(
+            JOURNAL_DIR, f"navidrome-{playlist_id}-{int(time.time() * 1000)}.json"
+        )
+        data = {
+            "playlist_id": playlist_id,
+            "created_at": time.time(),
+            "before_ids": [e["id"] for e in entries],
+            "final_ids": [e["id"] for e in plan["keep"]],
+            "remove_indexes": plan["remove_indexes"],
+        }
+        with open(path, "w") as file:
+            json.dump(data, file, indent=2)
+        os.chmod(path, 0o600)
+        return path
+    except OSError as exc:
+        raise PorterFatalError(f"could not write Navidrome cleanup journal: {exc}") from exc
+
+
+def cleanup_subsonic_playlist_duplicates(playlist_name, playlist_id, dry_run=False):
+    entries, _description = get_subsonic_playlist_entries(playlist_id)
+    plan = plan_subsonic_duplicate_removals(entries)
+    summary = {
+        "duplicate_count": len(plan["remove_indexes"]),
+        "remove_indexes": list(plan["remove_indexes"]),
+        "suspects": plan["suspects"][:100],
+        "suspect_count": len(plan["suspects"]),
+        "removed": 0,
+        "verified": None,
+    }
+    if not plan["remove_indexes"]:
+        return summary
+    if dry_run:
+        summary["would_remove"] = len(plan["remove_indexes"])
+        return summary
+    expected_ids = [e["id"] for e in plan["keep"]]
+    journal_path = _write_navidrome_journal(playlist_id, entries, plan)
+    summary["journal_path"] = journal_path
+    response = requests.get(
+        f"{SUBSONIC_BASE_URL}/updatePlaylist",
+        params={
+            **SUBSONIC_AUTH_PARAMS,
+            "playlistId": playlist_id,
+            "songIndexToRemove": list(plan["remove_indexes"]),
+        },
+        timeout=HTTP_TIMEOUT,
+    )
+    if _check_subsonic_response(
+        response, context=f"updatePlaylist(remove duplicates) for '{playlist_name}'"
+    ) is None:
+        raise PorterFatalError(
+            f"Navidrome cleanup delete failed for '{playlist_name}'; journal: {journal_path}"
+        )
+    after, _ = get_subsonic_playlist_entries(playlist_id)
+    after_ids = [e["id"] for e in after]
+    if after_ids != expected_ids:
+        raise PorterFatalError(
+            f"Navidrome cleanup verification failed for '{playlist_name}'; journal: {journal_path}"
+        )
+    summary["removed"] = len(plan["remove_indexes"])
+    summary["verified"] = True
+    return summary
+
+
 def create_or_update_subsonic_playlist(playlist_name, song_ids, description):
     unique_song_ids = unique_ids(song_ids)
     try:
@@ -629,6 +795,13 @@ def create_or_update_subsonic_playlist(playlist_name, song_ids, description):
         # which would silently and permanently delete any track that failed
         # to match on this particular run even though it was correctly
         # present before. So for an existing playlist we only ever add.
+        try:
+            cleanup_subsonic_playlist_duplicates(playlist_name, pl_id)
+        except PorterFatalError:
+            raise
+        except (RuntimeError, requests.exceptions.RequestException) as exc:
+            print(f"[Subsonic ERROR] could not dedupe existing playlist '{playlist_name}': {exc}")
+            return False
         existing_ids = get_subsonic_playlist_song_ids(pl_id)
         if existing_ids is None:
             # Couldn't read the current contents; adding blindly would
@@ -723,7 +896,7 @@ def sync_likes_and_playcounts():
             title = tr["name"]
             artists = ", ".join(a["name"] for a in (tr.get("artists") or []))
 
-            subsonic_id = search_subsonic_song(title, artists)
+            subsonic_id = search_subsonic_song(title, artists, tr.get("duration_ms"))
             if subsonic_id:
                 enrich_matched_song(subsonic_id)
                 if star_subsonic_song(subsonic_id):
@@ -1172,9 +1345,10 @@ def _is_removable_track(rec):
     )
 
 
-def plan_duplicate_removals(parsed_items):
-    """Plan exact-URI duplicate removal; never auto-remove local/non-track copies."""
+def plan_duplicate_removals(parsed_items, dedupe_isrc=True):
+    """Plan duplicate removal (exact URI + same ISRC); report other suspects."""
     seen_uris = set()
+    seen_isrc = {}
     keep = []
     remove = {}
     local_duplicates = []
@@ -1201,7 +1375,16 @@ def plan_duplicate_removals(parsed_items):
                 keep.append(entry)
             continue
         seen_uris.add(uri)
+        isrc = (rec.get("isrc") or "").strip()
+        if dedupe_isrc and isrc and isrc in seen_isrc:
+            if _is_removable_track(rec):
+                remove.setdefault(uri, []).append(entry["position"])
+            else:
+                keep.append(entry)
+            continue
         keep.append(entry)
+        if isrc:
+            seen_isrc[isrc] = uri
         key = title_key(rec.get("name") or "")
         if key[0]:
             for old in by_title.get(key, []):
@@ -1352,6 +1535,11 @@ def _remove_all_reinsert(sp, playlist_id, before_parsed, plan, journal_path, exp
         ) from exc
 
 
+def _expected_is_subsequence(expected, actual):
+    iterator = iter(actual)
+    return all(any(item == wanted for item in iterator) for wanted in expected)
+
+
 def cleanup_playlist_duplicates(playlist_id, dry_run=False, position_mode=None):
     before = get_playlist_contents(playlist_id)
     plan = plan_duplicate_removals(before)
@@ -1359,7 +1547,7 @@ def cleanup_playlist_duplicates(playlist_id, dry_run=False, position_mode=None):
     summary["removed"] = 0
     summary["verified"] = None
     summary["report_only"] = False
-    expected = _expected_removable_sequence(before)
+    expected = _removable_uri_sequence(plan["keep"])
     if dry_run or not plan["remove"]:
         summary["removed"] = 0
         summary["would_remove"] = summary["exact_duplicate_count"] if dry_run else 0
@@ -1391,10 +1579,10 @@ def cleanup_playlist_duplicates(playlist_id, dry_run=False, position_mode=None):
                 ) from exc
             current = get_playlist_contents(playlist_id)
             actual_unique = _unique_removable_uri_sequence(current)
-            if actual_unique != expected:
+            if not _expected_is_subsequence(expected, actual_unique):
                 current = get_playlist_contents(playlist_id)
                 actual_unique = _unique_removable_uri_sequence(current)
-                if actual_unique != expected:
+                if not _expected_is_subsequence(expected, actual_unique):
                     _restore_missing_tracks(sp, playlist_id, expected, journal_path)
                     raise PorterFatalError(
                         f"cleanup verification mismatch for {playlist_id}; journal: {journal_path}"
@@ -1490,9 +1678,14 @@ def sync_playlists_to_spotify(dry_run=False, report=None, only_playlists=None,
             entry["skipped"] = "duplicate server playlist names"
             continue
         try:
+            entry["navidrome_cleanup"] = cleanup_subsonic_playlist_duplicates(
+                name, srv_id, dry_run=dry_run
+            )
             srv_tracks = fetch_subsonic_playlist(srv_id)
+        except PorterFatalError:
+            raise
         except Exception as exc:
-            entry["error"] = f"Subsonic playlist read failed: {exc}"
+            entry["error"] = f"Subsonic playlist read/cleanup failed: {exc}"
             result["errors"].append(f"{name}: {entry['error']}")
             continue
         if not srv_tracks:
@@ -1740,7 +1933,7 @@ def run():
                     tn = tr['name']
                     artists = ", ".join(a['name'] for a in (tr.get("artists") or []))
                     alb = (tr.get("album") or {}).get("name", "Unknown album")
-                    sid = search_subsonic_song(tn, artists)
+                    sid = search_subsonic_song(tn, artists, tr.get("duration_ms"))
                     if sid:
                         enrich_matched_song(sid)
                         ids.append(sid)

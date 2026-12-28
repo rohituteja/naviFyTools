@@ -693,7 +693,9 @@ class PorterTests(AudioFixture):
 
     def test_porter_uploads_cover_through_navidrome_native_api(self):
         image = MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"})
-        image.iter_content.return_value = [b"fake-", b"jpeg"]
+        jpeg = io.BytesIO()
+        Image.new("RGB", (8, 8), "#2374ab").save(jpeg, "JPEG")
+        image.iter_content.return_value = [jpeg.getvalue()]
         image.__enter__.return_value = image
         login = response(data={"token": "native-token"})
         upload = response(data={"status": "ok"})
@@ -708,8 +710,13 @@ class PorterTests(AudioFixture):
         for call in post.call_args_list[1:]:
             self.assertEqual(call.args[0], "http://navidrome.invalid/api/playlist/pl-1/image")
             self.assertEqual(call.kwargs["headers"], {"X-ND-Authorization": "Bearer native-token"})
-            self.assertEqual(call.kwargs["files"]["image"],
-                             ("cover.jpg", b"fake-jpeg", "image/jpeg"))
+            filename, payload, content_type = call.kwargs["files"]["image"]
+            self.assertEqual(filename, "cover.png")
+            self.assertEqual(content_type, "image/png")
+            self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
+            with Image.open(io.BytesIO(payload)) as decoded:
+                self.assertEqual(decoded.format, "PNG")
+                self.assertEqual(decoded.size, (8, 8))
 
     def test_porter_cover_upload_rejects_bad_image_and_http_error(self):
         self.porter._navidrome_token = "native-token"
@@ -727,7 +734,9 @@ class PorterTests(AudioFixture):
             self.assertIn("failed to fetch image", log.call_args.args[0])
 
         image = MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"})
-        image.iter_content.return_value = [b"jpeg"]
+        jpeg = io.BytesIO()
+        Image.new("RGB", (8, 8), "#2374ab").save(jpeg, "JPEG")
+        image.iter_content.return_value = [jpeg.getvalue()]
         image.__enter__.return_value = image
         denied = response(403, data={})
         with patch("requests.get", return_value=image), \
