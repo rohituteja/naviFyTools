@@ -1616,6 +1616,11 @@ def cleanup_playlist_duplicates(playlist_id, dry_run=False, position_mode=None):
     return summary, after
 
 
+def _is_local_only_playlist(name):
+    lowered = (name or "").strip().lower()
+    return lowered.startswith("daily mix") or lowered == "navidj"
+
+
 def _add_playlist_items(sp, playlist_id, uris, entry=None):
     for i in range(0, len(uris), PLAYLIST_BATCH_SIZE):
         batch = uris[i:i + PLAYLIST_BATCH_SIZE]
@@ -1675,8 +1680,8 @@ def sync_playlists_to_spotify(dry_run=False, report=None, only_playlists=None,
             "rejected": [], "search_errors": [], "matches": [],
         }
         result["playlists"].append(entry)
-        if name == "naviDJ":
-            entry["skipped"] = "naviDJ"
+        if _is_local_only_playlist(name):
+            entry["skipped"] = "local-only playlist"
             continue
         if server_name_counts.get(name, 0) > 1:
             entry["skipped"] = "duplicate server playlist names"

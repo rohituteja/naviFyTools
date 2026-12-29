@@ -466,6 +466,8 @@ class PorterPlaylistTests(unittest.TestCase):
         root = ET.fromstring(
             '<subsonic-response status="ok"><playlists>'
             '<playlist name="Mix" id="nd1"/>'
+            '<playlist name="Daily Mix" id="nd2"/>'
+            '<playlist name="naviDJ" id="nd3"/>'
             '</playlists></subsonic-response>'
         )
         get_resp = Mock(content=b"")
@@ -482,6 +484,8 @@ class PorterPlaylistTests(unittest.TestCase):
         self.assertEqual(entry["cleanup"]["would_remove"], 1)
         self.assertEqual(entry["would_add"], 1)
         self.assertTrue(report["dry_run"])
+        skipped = {e["name"]: e.get("skipped") for e in report["playlists"][1:]}
+        self.assertEqual(skipped, {"Daily Mix": "local-only playlist", "naviDJ": "local-only playlist"})
 
     def test_subsonic_unique_ids(self):
         p = self.porter
